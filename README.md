@@ -21,38 +21,7 @@ This project demonstrates a **Zero-Trust, Event-Driven Remediation** architectur
 
 ## 🏗️ System Architecture
 
-```mermaid
-flowchart LR
-    subgraph IaC ["1. Infrastructure as Code"]
-        TF["Terraform (HCL)"]
-    end
-
-    subgraph Target ["2. Protected Environment (eu-north-1)"]
-        VPC["Isolated VPC & Security Group<br/>(Default Deny Ingress)"]
-        S3["Target S3 Bucket<br/>(4-Layer Public Access Block)"]
-    end
-
-    subgraph Detection ["3. Audit & Detection"]
-        CT["AWS CloudTrail<br/>(API Audit & SHA-256 Validation)"]
-        EB["Amazon EventBridge<br/>(Planned - Phase 2)"]
-    end
-
-    subgraph Response ["4. Automated Remediation"]
-        L["AWS Lambda (Python / boto3)<br/>(Planned - Phase 2)"]
-    end
-
-    TF -->|Provisions| Target
-    TF -->|Configures| CT
-    Target -.->|Logs API Calls| CT
-    CT -.->|Streams Events| EB
-    EB ==>|Triggers < 3s| L
-    L ==>|Auto-Reverts Misconfiguration| Target
-
-    style IaC fill:#1e293b,stroke:#64748b,color:#fff
-    style Target fill:#0f172a,stroke:#3b82f6,color:#fff
-    style Detection fill:#1e1b4b,stroke:#8b5cf6,color:#fff
-    style Response fill:#064e3b,stroke:#10b981,color:#fff
-```
+![AWS Self-Healing Cloud Architecture](docs/architecture.png)
 
 ---
 
