@@ -13,7 +13,7 @@
 
 ## 🎯 Why This Project?
 
-In modern cloud environments, human errors and compromised credentials often lead to critical misconfigurations—such as exposing SSH (`0.0.0.0/0`) or making private S3 buckets public. Relying solely on manual alert triage introduces dangerous detection-to-remediation delays.
+In modern cloud environments, human errors and compromised credentials often lead to critical misconfigurations-such as exposing SSH (`0.0.0.0/0`) or making private S3 buckets public. Relying solely on manual alert triage introduces dangerous detection-to-remediation delays.
 
 This project demonstrates a **Zero-Trust, Event-Driven Remediation** architecture built 100% as Infrastructure as Code (IaC) within the AWS Free Tier.
 
