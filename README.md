@@ -1,49 +1,193 @@
 # 🛡️ Self-Healing Cloud Infrastructure (AWS + Terraform)
 
-[![Terraform](https://img.shields.io/badge/Terraform-1.5%2B-7B42BC?style=flat&logo=terraform&logoColor=white)](https://www.terraform.io/)
-[![AWS](https://img.shields.io/badge/AWS-eu--north--1-FF9900?style=flat&logo=amazonaws&logoColor=white)](https://aws.amazon.com/)
-[![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=flat&logo=python&logoColor=white)](https://www.python.org/)
-[![Status](https://img.shields.io/badge/Phase%201-Completed-10B981?style=flat)](#)
+[![Terraform](https://img.shields.io/badge/Terraform-1.5%2B-7B42BC?style=for-the-badge&logo=terraform&logoColor=white)](https://www.terraform.io/)
+[![AWS](https://img.shields.io/badge/AWS-eu--north--1-FF9900?style=for-the-badge&logo=amazonaws&logoColor=white)](https://aws.amazon.com/)
+[![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
+[![Lambda](https://img.shields.io/badge/AWS_Lambda-boto3-FF9900?style=for-the-badge&logo=awslambda&logoColor=white)](https://aws.amazon.com/lambda/)
 
-> **Automated, event-driven cloud security remediation lab.**
->
-> Provision hardened baseline infrastructure with Terraform, monitor control-plane API calls in real time via CloudTrail & EventBridge, and automatically revert unauthorized security misconfigurations using Python & AWS Lambda.
+![Phase 1](https://img.shields.io/badge/Phase_1-Completed_✅-10B981?style=flat-square)
+![Phase 2](https://img.shields.io/badge/Phase_2-In_Progress_🚧-F59E0B?style=flat-square)
+![Free Tier](https://img.shields.io/badge/AWS-Free_Tier-3B82F6?style=flat-square)
+![IaC](https://img.shields.io/badge/100%25-Infrastructure_as_Code-7B42BC?style=flat-square)
+
+> ⚡ **Event-driven cloud security remediation lab.**
+> Someone opens SSH to the world or turns off S3 protection? The infrastructure **fixes itself** — in seconds.
 
 ---
 
 ## 🎯 Why This Project?
 
-In modern cloud environments, human errors and compromised credentials often lead to critical misconfigurations-such as exposing SSH (`0.0.0.0/0`) or making private S3 buckets public. Relying solely on manual alert triage introduces dangerous detection-to-remediation delays.
-
-This project demonstrates a **Zero-Trust, Event-Driven Remediation** architecture built 100% as Infrastructure as Code (IaC) within the AWS Free Tier.
+| 😱 Problem | 💡 Solution |
+| :--- | :--- |
+| Human errors & stolen credentials create misconfigurations (`0.0.0.0/0`, public S3) | 🔍 Watch every control-plane API call in real time |
+| Manual alert triage = dangerous delay | 🤖 Auto-rollback with serverless Python |
+| Hard-to-audit "click-ops" | 📜 Everything defined as Terraform code |
 
 ---
 
-## 🏗️ System Architecture
+## 🏗️ Architecture
 
 ![AWS Self-Healing Cloud Architecture](docs/architecture.png)
 
+**Flow in 6 steps:**
+
+`⚠️ Misconfiguration` ➜ `📡 CloudTrail` ➜ `🔀 EventBridge` ➜ `⚡ Lambda` ➜ `🔧 Auto-fix` ➜ `📝 CloudWatch Logs`
+
 ---
 
-## 🚀 Project Roadmap & Status
+## 🚀 Roadmap
 
-### ✅ Phase 1: Hardened Baseline & API Audit Layer *(Completed)*
+### ✅ Phase 1 — Hardened Baseline & Audit Layer
 
-All foundational resources are defined declaratively in Terraform and deployed to **`eu-north-1` (Stockholm)**:
+| | Component | File | Purpose |
+| :-: | :--- | :--- | :--- |
+| 🌍 | **Provider & Governance** | `provider.tf` | Pinned versions, `default_tags`, scoped region |
+| 🔥 | **Network & Firewall** | `target_infra.tf` | VPC `10.0.0.0/16` + Security Group with **Default Deny** |
+| 🪣 | **Data Protection** | `target_infra.tf` | S3 bucket with all **4 Public Access Block** layers |
+| 🕵️ | **Control-Plane Audit** | `cloudtrail.tf` | CloudTrail + least-privilege log bucket + **SHA-256 validation** |
 
-| Component | File | Security & Architectural Purpose |
+### 🚧 Phase 2 — Detection & Auto-Remediation
+
+- [x] 🐍 **Lambda remediation engine** (`remediation.py`) — *done*
+- [ ] 🔀 EventBridge rules → Lambda trigger (Terraform)
+- [ ] 🔐 Least-privilege IAM role scoped to target SG & bucket ARNs
+- [ ] 💥 Live attack simulation + recovery timing in CloudWatch
+
+---
+
+## 🤖 Remediation Engine (`remediation.py`)
+
+Python 3.12 + `boto3`. Receives CloudTrail events from EventBridge and rolls back unauthorized changes.
+
+### 🎬 What it reacts to
+
+| 🚨 Event | 🎯 Target | 🛠️ Automatic Action |
 | :--- | :--- | :--- |
-| **Provider & Governance** | `provider.tf` | Pinned provider versions (`~> 5.0`), enforced `default_tags` (`Project`, `ManagedBy`, `Environment`) for asset attribution, and scoped region to comply with SCP guardrails. |
-| **Network & Firewall** | `target_infra.tf` | Custom VPC (`10.0.0.0/16`) paired with a stateful Security Group enforcing an implicit **Default Deny** on all inbound traffic. |
-| **Data Protection** | `target_infra.tf` | Idempotently named S3 bucket (`random_id`) locked down with all 4 **Public Access Block** layers against ACL and bucket policy leaks. |
-| **Control-Plane Audit** | `cloudtrail.tf` | Dedicated CloudTrail logging management events + global IAM/STS activity, backed by a least-privilege S3 bucket policy and cryptographic **SHA-256 log validation**. |
+| `AuthorizeSecurityGroupIngress` | 🔥 Security Group | Revokes **all** inbound rules → back to **Default Deny** |
+| `PutBucketPublicAccessBlock` | 🪣 S3 Bucket | Restores all 4 protections to `True` |
+| `DeleteBucketPublicAccessBlock` | 🪣 S3 Bucket | Restores all 4 protections to `True` |
 
-### ⏳ Phase 2: Event-Driven Detection & Auto-Remediation *(Up Next)*
+### 🧠 Smart by design
 
-* **Real-Time Event Routing:** Configure Amazon EventBridge rules to intercept `AuthorizeSecurityGroupIngress` and `Put/DeleteBucketPublicAccessBlock` API calls.
-* **Serverless Remediation Engine:** Deploy a Python (`boto3`) AWS Lambda function with built-in **anti-loop protection** (`userIdentity` filtering) to immediately roll back unauthorized changes.
-* **Least-Privilege IAM:** Restrict Lambda execution permissions strictly to the target Security Group and S3 Bucket ARNs.
-* **Live Attack Simulation:** Trigger intentional misconfigurations via AWS CLI and verify sub-10-second automated recovery in CloudWatch Logs.
+- ♻️ **Anti-loop protection** — ignores events caused by its own IAM role, so the Lambda never triggers itself
+- 🎯 **Scoped to targets only** — acts exclusively on the configured Security Group and bucket
+- 🔁 **Idempotent** — if the resource is already compliant, it does nothing
+- 📝 **Structured JSON logs** — who, from where, when, and what was fixed
+
+### ⚙️ Configuration
+
+| Variable | Description |
+| :--- | :--- |
+| `TARGET_SG_ID` | 🔥 Security Group to protect |
+| `TARGET_BUCKET_NAME` | 🪣 S3 bucket to protect |
+
+### 🧾 Example incident log
+
+```json
+{
+  "alert": "SECURITY_INCIDENT_REMEDIATED",
+  "resource_type": "EC2_SECURITY_GROUP",
+  "resource_id": "sg-0abc123...",
+  "trigger_event": "AuthorizeSecurityGroupIngress",
+  "actor_arn": "arn:aws:iam::123456789012:user/someone",
+  "source_ip": "203.0.113.10",
+  "action_taken": "Revoked unauthorized inbound rules to restore Default Deny"
+}
+```
+
+<details>
+<summary><b>👨‍💻 Show full source code (<code>remediation.py</code>)</b></summary>
+
+```python
+import json
+import os
+import boto3
+
+ec2_client=boto3.client("ec2")
+s3_client=boto3.client("s3")
+
+TARGET_SG_ID=os.environ["TARGET_SG_ID"]
+TARGET_BUCKET_NAME=os.environ["TARGET_BUCKET_NAME"]
+LAMBDA_ROLE_NAME="self-healing-lambda-role"
+
+def lambda_handler(event, context):
+    detail = event.get("detail") or {}
+    event_name = detail.get("eventName", "UnknownEvent")
+    actor_arn = (detail.get("userIdentity") or {}).get("arn", "UnknownActor")
+    source_ip = detail.get("sourceIPAddress", "UnknownIP")
+    event_time = detail.get("eventTime", "UnknownTime")
+
+    if LAMBDA_ROLE_NAME in actor_arn:
+        print(f"Skipping self-action for event '{event_name}' triggered by '{actor_arn}'")
+        return {"statusCode": 200, "body": "Ignored self-triggered event"}
+
+    if event_name == "AuthorizeSecurityGroupIngress":
+        remediate_security_group(detail, actor_arn, source_ip, event_time)
+    elif event_name in ("PutBucketPublicAccessBlock", "DeleteBucketPublicAccessBlock"):
+        remediate_s3_public_access(detail, event_name, actor_arn, source_ip, event_time)
+    else:
+        print(f"Unhandled event received: {event_name}")
+
+    return {"statusCode": 200, "body": f"Processed {event_name}"}
+
+def remediate_security_group(detail, actor_arn, source_ip, event_time):
+    group_id = (detail.get("requestParameters") or {}).get("groupId")
+    if group_id != TARGET_SG_ID:
+        return
+
+    response = ec2_client.describe_security_groups(GroupIds=[group_id])
+    current_permissions = response["SecurityGroups"][0].get("IpPermissions", [])
+
+    if not current_permissions:
+        print(f"No inbound rules found on {group_id}; already compliant.")
+        return
+
+    ec2_client.revoke_security_group_ingress(
+        GroupId=group_id,
+        IpPermissions=current_permissions
+    )
+
+    print(json.dumps({
+        "alert": "SECURITY_INCIDENT_REMEDIATED",
+        "resource_type": "EC2_SECURITY_GROUP",
+        "resource_id": group_id,
+        "trigger_event": "AuthorizeSecurityGroupIngress",
+        "actor_arn": actor_arn,
+        "source_ip": source_ip,
+        "event_time": event_time,
+        "revoked_rules": current_permissions,
+        "action_taken": "Revoked unauthorized inbound rules to restore Default Deny"
+    }, default=str))
+
+def remediate_s3_public_access(detail, event_name, actor_arn, source_ip, event_time):
+    bucket_name = (detail.get("requestParameters") or {}).get("bucketName")
+
+    if bucket_name != TARGET_BUCKET_NAME:
+        return
+
+    s3_client.put_public_access_block(
+        Bucket=bucket_name,
+        PublicAccessBlockConfiguration={
+            "BlockPublicAcls": True,
+            "IgnorePublicAcls": True,
+            "BlockPublicPolicy": True,
+            "RestrictPublicBuckets": True
+        }
+    )
+
+    print(json.dumps({
+        "alert": "SECURITY_INCIDENT_REMEDIATED",
+        "resource_type": "S3_BUCKET",
+        "resource_id": bucket_name,
+        "trigger_event": event_name,
+        "actor_arn": actor_arn,
+        "source_ip": source_ip,
+        "event_time": event_time,
+        "action_taken": "Restored all 4 S3 Public Access Block protections to True"
+    }))
+```
+
+</details>
 
 ---
 
@@ -51,41 +195,49 @@ All foundational resources are defined declaratively in Terraform and deployed t
 
 ```text
 aws-self-healing-cloud/
-├── .gitignore          # Protects state files (*.tfstate), local plugins, and build artifacts
-├── provider.tf         # Terraform & AWS provider constraints, region, and resource tagging
-├── target_infra.tf     # Target VPC, Default-Deny Security Group, and hardened S3 bucket
-├── cloudtrail.tf       # CloudTrail audit trail, dedicated log storage, and bucket policy
-├── outputs.tf          # Dynamic resource identifiers exported post-deployment
-└── README.md           # Project architecture and deployment documentation
+├── 📄 provider.tf         # Provider constraints, region, tagging
+├── 🌐 target_infra.tf     # VPC, Default-Deny SG, hardened S3 bucket
+├── 🕵️ cloudtrail.tf       # Audit trail + log storage + bucket policy
+├── 🐍 remediation.py      # Lambda auto-remediation engine
+├── 📤 outputs.tf          # Exported resource identifiers
+├── 🖼️ docs/               # Architecture diagram
+├── 🚫 .gitignore          # Keeps state files out of Git
+└── 📘 README.md
 ```
 
 ---
 
-## 🛠️ Quick Start (Reproducing Phase 1)
+## 🛠️ Quick Start
 
-1. **Authenticate via AWS CLI**:
-   ```powershell
-   aws configure
-   # Set Default region name: eu-north-1
-   ```
-2. **Initialize & preview the execution plan:**
-   ```powershell
-   terraform init
-   terraform plan
-   ```
-3. **Deploy the baseline infrastructure:**
-   ```powershell
-   terraform apply
-   ```
-4. **Inspect provisioned resource IDs:**
-   ```powershell
-   terraform output
-   ```
+```powershell
+aws configure                # region: eu-north-1
+terraform init
+terraform plan
+terraform apply
+terraform output
+```
 
 ---
 
-## 🔒 Security Best Practices Applied
+## 🔒 Security Practices
 
-* **Zero Root Usage:** All IaC deployments run through a dedicated `terraform-admin` IAM identity.
-* **State File Hygiene:** `.tfstate` files are strictly excluded from version control via `.gitignore` to prevent infrastructure metadata leakage.
-* **Forensic Log Integrity:** CloudTrail log file validation generates signed SHA-256 digest files to detect any tampering with audit logs.
+| | Practice | Why |
+| :-: | :--- | :--- |
+| 👤 | **No root usage** | Deployments via dedicated `terraform-admin` IAM identity |
+| 🗄️ | **State file hygiene** | `*.tfstate` excluded from Git |
+| 🔏 | **Log integrity** | CloudTrail SHA-256 digests detect tampering |
+| 🔑 | **Least privilege** | Lambda role limited to target resources only |
+
+---
+
+## 🧰 Tech Stack
+
+`Terraform` · `AWS CloudTrail` · `Amazon EventBridge` · `AWS Lambda` · `Python 3.12` · `boto3` · `CloudWatch Logs` · `IAM` · `S3` · `VPC`
+
+---
+
+<div align="center">
+
+⭐ *If you find this project useful, drop a star!* ⭐
+
+</div>
