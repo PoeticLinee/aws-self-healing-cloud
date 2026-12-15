@@ -50,7 +50,7 @@
 
 - [x] 🐍 **Lambda remediation engine** (`remediation.py`) — *done*
 - [ ] 🔀 EventBridge rules → Lambda trigger (Terraform)
-- [ ] 🔐 Least-privilege IAM role scoped to target SG & bucket ARNs
+- [x] 🔐 **Least-privilege IAM role** scoped to target SG & bucket ARNs (`iam.tf`) — *done*
 - [ ] 💥 Live attack simulation + recovery timing in CloudWatch
 
 ---
@@ -191,6 +191,94 @@ def remediate_s3_public_access(detail, event_name, actor_arn, source_ip, event_t
 
 ---
 
+## 🔐 Identity & Permissions (`iam.tf`)
+
+The Lambda runs with its own dedicated role — it can touch **only** the two protected resources, nothing else.
+
+| | Permission | Scope | Why |
+| :-: | :--- | :--- | :--- |
+| 📝 | `logs:CreateLogStream`, `logs:PutLogEvents` | Lambda log group only | Write incident logs |
+| 🔎 | `ec2:DescribeSecurityGroups` | `*` *(AWS requires it)* | Read current rules |
+| 🔥 | `ec2:RevokeSecurityGroupIngress` | **Target SG ARN only** | Roll back open ports |
+| 🪣 | `s3:PutBucketPublicAccessBlock` | **Target bucket ARN only** | Restore S3 protection |
+
+### ✨ Highlights
+
+- 🚫 **No wildcards on write actions** — every change permission is pinned to a single ARN
+- 🔗 **No hardcoded ARNs** — resources are referenced directly in Terraform
+- 🗑️ **7-day log retention** — keeps logs useful and storage costs near zero
+- 🧩 **Role name is shared with the anti-loop check** in `remediation.py`
+
+<details>
+<summary><b>👨‍💻 Show full source code (<code>iam.tf</code>)</b></summary>
+
+```hcl
+resource "aws_cloudwatch_log_group" "lambda_logs" {
+  name              = "/aws/lambda/self-healing-remediator"
+  retention_in_days = 7
+}
+
+resource "aws_iam_role" "lambda_exec_role" {
+  name = "self-healing-lambda-role"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid    = "AllowLambdaServiceAssumeRole"
+        Effect = "Allow"
+        Principal = {
+          Service = "lambda.amazonaws.com"
+        }
+        Action = "sts:AssumeRole"
+      }
+    ]
+  })
+}
+
+resource "aws_iam_role_policy" "lambda_least_privilege" {
+  name = "self-healing-least-privilege-policy"
+  role = aws_iam_role.lambda_exec_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid    = "AllowCloudWatchLogging"
+        Effect = "Allow"
+        Action = [
+          "logs:CreateLogStream",
+          "logs:PutLogEvents"
+        ]
+        Resource = "${aws_cloudwatch_log_group.lambda_logs.arn}:*"
+      },
+      {
+        Sid      = "AllowDescribeSecurityGroups"
+        Effect   = "Allow"
+        Action   = ["ec2:DescribeSecurityGroups"]
+        Resource = "*"
+      },
+      {
+        Sid      = "AllowRevokeTargetSGIngress"
+        Effect   = "Allow"
+        Action   = ["ec2:RevokeSecurityGroupIngress"]
+        Resource = aws_security_group.target_sg.arn
+      },
+      {
+        Sid      = "AllowRestoreTargetS3PublicAccessBlock"
+        Effect   = "Allow"
+        Action   = ["s3:PutBucketPublicAccessBlock"]
+        Resource = aws_s3_bucket.target_bucket.arn
+      }
+    ]
+  })
+}
+```
+
+</details>
+
+---
+
 ## 📂 Repository Structure
 
 ```text
@@ -198,6 +286,7 @@ aws-self-healing-cloud/
 ├── 📄 provider.tf         # Provider constraints, region, tagging
 ├── 🌐 target_infra.tf     # VPC, Default-Deny SG, hardened S3 bucket
 ├── 🕵️ cloudtrail.tf       # Audit trail + log storage + bucket policy
+├── 🔐 iam.tf              # Lambda execution role + least-privilege policy + log group
 ├── 🐍 remediation.py      # Lambda auto-remediation engine
 ├── 📤 outputs.tf          # Exported resource identifiers
 ├── 🖼️ docs/               # Architecture diagram
