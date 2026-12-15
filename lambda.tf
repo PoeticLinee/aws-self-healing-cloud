@@ -1,0 +1,27 @@
+data "archive_file" "lambda_zip" {
+  type        = "zip"
+  source_file = "${path.module}/remediation.py"
+  output_path = "${path.module}/remediation.zip"
+}
+
+resource "aws_lambda_function" "remediator" {
+  filename         = data.archive_file.lambda_zip.output_path
+  function_name    = "self-healing-remediator"
+  role             = aws_iam_role.lambda_exec_role.arn
+  handler          = "remediation.lambda_handler"
+  source_code_hash = data.archive_file.lambda_zip.output_base64sha256
+  runtime          = "python3.12"
+  timeout          = 15
+
+  environment {
+    variables = {
+      TARGET_SG_ID       = aws_security_group.target_sg.id
+      TARGET_BUCKET_NAME = aws_s3_bucket.target_bucket.id
+    }
+  }
+
+  depends_on = [
+    aws_cloudwatch_log_group.lambda_logs,
+    aws_iam_role_policy.lambda_least_privilege
+  ]
+}

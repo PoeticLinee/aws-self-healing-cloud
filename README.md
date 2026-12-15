@@ -49,6 +49,7 @@
 ### 🚧 Phase 2 — Detection & Auto-Remediation
 
 - [x] 🐍 **Lambda remediation engine** (`remediation.py`) — *done*
+- [x] 📦 **Lambda deployment** — auto-packaged and deployed by Terraform (`lambda.tf`) — *done*
 - [ ] 🔀 EventBridge rules → Lambda trigger (Terraform)
 - [x] 🔐 **Least-privilege IAM role** scoped to target SG & bucket ARNs (`iam.tf`) — *done*
 - [ ] 💥 Live attack simulation + recovery timing in CloudWatch
@@ -279,18 +280,68 @@ resource "aws_iam_role_policy" "lambda_least_privilege" {
 
 ---
 
+## 📦 Lambda Deployment (`lambda.tf`)
+
+No manual zipping or console uploads — Terraform packages and deploys the function on every change.
+
+| | Step | What happens |
+| :-: | :--- | :--- |
+| 🗜️ | **Package** | `archive` provider zips `remediation.py` automatically |
+| 🔄 | **Redeploy on change** | `source_code_hash` triggers an update only when the code changes |
+| 🔗 | **Wire-up** | SG ID & bucket name injected as environment variables straight from Terraform resources |
+| ⏱️ | **Runtime** | Python 3.12 · handler `remediation.lambda_handler` · 15s timeout |
+| 🧱 | **Safe ordering** | `depends_on` creates the log group and IAM policy **before** the function |
+
+<details>
+<summary><b>👨‍💻 Show full source code (<code>lambda.tf</code>)</b></summary>
+
+```hcl
+data "archive_file" "lambda_zip" {
+  type        = "zip"
+  source_file = "${path.module}/remediation.py"
+  output_path = "${path.module}/remediation.zip"
+}
+
+resource "aws_lambda_function" "remediator" {
+  filename         = data.archive_file.lambda_zip.output_path
+  function_name    = "self-healing-remediator"
+  role             = aws_iam_role.lambda_exec_role.arn
+  handler          = "remediation.lambda_handler"
+  source_code_hash = data.archive_file.lambda_zip.output_base64sha256
+  runtime          = "python3.12"
+  timeout          = 15
+
+  environment {
+    variables = {
+      TARGET_SG_ID       = aws_security_group.target_sg.id
+      TARGET_BUCKET_NAME = aws_s3_bucket.target_bucket.id
+    }
+  }
+
+  depends_on = [
+    aws_cloudwatch_log_group.lambda_logs,
+    aws_iam_role_policy.lambda_least_privilege
+  ]
+}
+```
+
+</details>
+
+---
+
 ## 📂 Repository Structure
 
 ```text
 aws-self-healing-cloud/
-├── 📄 provider.tf         # Provider constraints, region, tagging
+├── 📄 provider.tf         # Providers (aws, random, archive), region, tagging
 ├── 🌐 target_infra.tf     # VPC, Default-Deny SG, hardened S3 bucket
 ├── 🕵️ cloudtrail.tf       # Audit trail + log storage + bucket policy
 ├── 🔐 iam.tf              # Lambda execution role + least-privilege policy + log group
+├── ⚡ lambda.tf           # Lambda packaging + deployment
 ├── 🐍 remediation.py      # Lambda auto-remediation engine
 ├── 📤 outputs.tf          # Exported resource identifiers
 ├── 🖼️ docs/               # Architecture diagram
-├── 🚫 .gitignore          # Keeps state files out of Git
+├── 🚫 .gitignore          # Keeps state files & build artifacts (*.zip) out of Git
 └── 📘 README.md
 ```
 
