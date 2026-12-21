@@ -6,7 +6,7 @@
 [![Lambda](https://img.shields.io/badge/AWS_Lambda-boto3-FF9900?style=for-the-badge&logo=awslambda&logoColor=white)](https://aws.amazon.com/lambda/)
 
 ![Phase 1](https://img.shields.io/badge/Phase_1-Completed_✅-10B981?style=flat-square)
-![Phase 2](https://img.shields.io/badge/Phase_2-In_Progress_🚧-F59E0B?style=flat-square)
+![Phase 2](https://img.shields.io/badge/Phase_2-Completed_✅-10B981?style=flat-square)
 ![Free Tier](https://img.shields.io/badge/AWS-Free_Tier-3B82F6?style=flat-square)
 ![IaC](https://img.shields.io/badge/100%25-Infrastructure_as_Code-7B42BC?style=flat-square)
 
@@ -539,7 +539,7 @@ aws-self-healing-cloud/
 ├── 🔀 eventbridge.tf      # Detection rules, Lambda targets + invoke permissions
 ├── 🐍 remediation.py      # Lambda auto-remediation engine
 ├── 📤 outputs.tf          # Exported resource identifiers
-├── 🖼️ docs/               # Architecture diagram
+├── 🖼️ docs/               # Architecture diagram + demo screenshots
 ├── 🚫 .gitignore          # Keeps state files & build artifacts (*.zip) out of Git
 └── 📘 README.md
 ```
@@ -555,6 +555,67 @@ terraform plan
 terraform apply
 terraform output
 ```
+
+---
+
+## 💥 Live Attack Simulation
+
+Both protected resources were deliberately misconfigured from the CLI (as the `terraform-admin` IAM user) to verify the whole chain: **CloudTrail ➜ EventBridge ➜ Lambda ➜ auto-fix**.
+
+### ⏱️ Results
+
+| Scenario | API call (`event_time`, UTC) | Remediation logged (UTC) | Time to fix | Lambda duration |
+| :--- | :---: | :---: | :---: | :---: |
+| 🪣 S3 Public Access Block disabled | 13:11:38 | 13:11:46.677 | **~9 s** | 583 ms (+589 ms cold start) |
+| 🔥 SSH (22) opened to `0.0.0.0/0` | 13:17:22 | 13:17:26.964 | **~5 s** | 749 ms (+600 ms cold start) |
+
+> Measured on 2026-12-21, one run per scenario. CloudTrail `event_time` has one-second precision, so times are approximate.
+
+### ⚡ Lambda triggers
+
+Both EventBridge rules are attached to the function and `ENABLED`.
+
+![Lambda function with two EventBridge triggers](docs/demo-lambda-overview.png)
+
+### 🪣 Scenario 1: disabling S3 Public Access Block
+
+```powershell
+aws s3api put-public-access-block --bucket self-healing-target-171b976b --public-access-block-configuration "BlockPublicAcls=false,IgnorePublicAcls=false,BlockPublicPolicy=false,RestrictPublicBuckets=false"
+
+aws s3api get-public-access-block --bucket self-healing-target-171b976b
+
+Start-Sleep -Seconds 25
+
+aws s3api get-public-access-block --bucket self-healing-target-171b976b
+```
+
+The first check shows all four protections set to `false`. After 25 seconds all four are back to `true`, with no manual action.
+
+![S3 Public Access Block rollback in PowerShell](docs/demo-s3-rollback.png)
+
+**CloudWatch Logs:** the first invocation restores the protections and records who made the change. The Lambda's own `PutBucketPublicAccessBlock` call then triggers a second invocation, which the anti-loop check skips (`Skipping self-action`).
+
+![CloudWatch log of the S3 remediation and anti-loop skip](docs/demo-cloudwatch-s3.png)
+
+### 🔥 Scenario 2: opening SSH to the world
+
+```powershell
+aws ec2 authorize-security-group-ingress --group-id sg-0464177fb261c8ccd --protocol tcp --port 22 --cidr 0.0.0.0/0
+
+aws ec2 describe-security-groups --group-ids sg-0464177fb261c8ccd --query "SecurityGroups[0].IpPermissions"
+
+Start-Sleep -Seconds 25
+
+aws ec2 describe-security-groups --group-ids sg-0464177fb261c8ccd --query "SecurityGroups[0].IpPermissions"
+```
+
+AWS confirms the rule was created (`"Return": true`). Both checks return `[]`: the rule was already gone by the time of the first one. The CloudWatch log below shows the revoked rule.
+
+![Security Group rollback in PowerShell](docs/demo-sg-rollback.png)
+
+**CloudWatch Logs:** `revoked_rules` contains exactly the rule that was added (TCP 22 from `0.0.0.0/0`).
+
+![CloudWatch log of the Security Group remediation](docs/demo-cloudwatch-sg.png)
 
 ---
 
@@ -575,13 +636,13 @@ terraform output
 
 - [x] 🧱 **Protected resources & audit trail** (`provider.tf`, `target_infra.tf`, `cloudtrail.tf`) — *done*
 
-### 🚧 Phase 2 — Detection & Auto-Remediation
+### ✅ Phase 2 — Detection & Auto-Remediation
 
 - [x] 🐍 **Lambda remediation engine** (`remediation.py`) — *done*
 - [x] 📦 **Lambda deployment** — auto-packaged and deployed by Terraform (`lambda.tf`) — *done*
 - [x] 🔀 **EventBridge rules → Lambda trigger** (`eventbridge.tf`) — *done*
 - [x] 🔐 **Least-privilege IAM role** scoped to target SG & bucket ARNs (`iam.tf`) — *done*
-- [ ] 💥 Live attack simulation + recovery timing in CloudWatch
+- [x] 💥 **Live attack simulation** + recovery timing in CloudWatch ([results](#-live-attack-simulation)) — *done*
 
 ---
 
