@@ -35,9 +35,9 @@
 
 ---
 
-## 🚀 Roadmap
+## 🧱 Protected Resources & Audit (`target_infra.tf`, `cloudtrail.tf`)
 
-### ✅ Phase 1 — Hardened Baseline & Audit Layer
+The baseline defines what is protected and records control-plane API calls.
 
 | | Component | File | Purpose |
 | :-: | :--- | :--- | :--- |
@@ -46,13 +46,92 @@
 | 🪣 | **Data Protection** | `target_infra.tf` | S3 bucket with all **4 Public Access Block** layers |
 | 🕵️ | **Control-Plane Audit** | `cloudtrail.tf` | CloudTrail + least-privilege log bucket + **SHA-256 validation** |
 
-### 🚧 Phase 2 — Detection & Auto-Remediation
+---
 
-- [x] 🐍 **Lambda remediation engine** (`remediation.py`) — *done*
-- [x] 📦 **Lambda deployment** — auto-packaged and deployed by Terraform (`lambda.tf`) — *done*
-- [ ] 🔀 EventBridge rules → Lambda trigger (Terraform)
-- [x] 🔐 **Least-privilege IAM role** scoped to target SG & bucket ARNs (`iam.tf`) — *done*
-- [ ] 💥 Live attack simulation + recovery timing in CloudWatch
+## 🔀 Event Detection (`eventbridge.tf`)
+
+EventBridge connects the audit layer to the remediation engine. It matches CloudTrail API calls on the protected resources and invokes the Lambda, with no polling.
+
+| | Rule | Source | Events | Filter |
+| :-: | :--- | :--- | :--- | :--- |
+| 🔥 | `detect-sg-ingress-change` | `aws.ec2` | `AuthorizeSecurityGroupIngress` | Target SG ID only |
+| 🪣 | `detect-s3-public-access-change` | `aws.s3` | `PutBucketPublicAccessBlock`, `DeleteBucketPublicAccessBlock` | Target bucket name only |
+
+### ✨ Highlights
+
+- 🎯 **Filtered at the source** — changes to other Security Groups and buckets never invoke the Lambda
+- 🔗 **No hardcoded IDs** — SG ID and bucket name come straight from Terraform resources
+- 🔑 **Scoped invoke permissions** — each `aws_lambda_permission` allows only its own rule ARN
+- 🧱 **One Lambda, two triggers** — the function routes each event by `eventName`
+
+<details>
+<summary><b>👨‍💻 Show full source code (<code>eventbridge.tf</code>)</b></summary>
+
+```hcl
+resource "aws_cloudwatch_event_rule" "sg_ingress_rule" {
+  name        = "detect-sg-ingress-change"
+  description = "Triggers remediation Lambda when inbound rules are added to the target Security Group"
+
+  event_pattern = jsonencode({
+    source      = ["aws.ec2"]
+    detail-type = ["AWS API Call via CloudTrail"]
+    detail = {
+      eventSource = ["ec2.amazonaws.com"]
+      eventName   = ["AuthorizeSecurityGroupIngress"]
+      requestParameters = {
+        groupId = [aws_security_group.target_sg.id]
+      }
+    }
+  })
+}
+
+resource "aws_cloudwatch_event_target" "sg_target" {
+  rule      = aws_cloudwatch_event_rule.sg_ingress_rule.name
+  target_id = "InvokeRemediationLambdaSG"
+  arn       = aws_lambda_function.remediator.arn
+}
+
+resource "aws_lambda_permission" "allow_eventbridge_sg" {
+  statement_id  = "AllowExecutionFromEventBridgeSG"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.remediator.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.sg_ingress_rule.arn
+}
+
+resource "aws_cloudwatch_event_rule" "s3_pab_rule" {
+  name        = "detect-s3-public-access-change"
+  description = "Triggers remediation Lambda when Public Access Block is weakened or deleted on the target bucket"
+
+  event_pattern = jsonencode({
+    source      = ["aws.s3"]
+    detail-type = ["AWS API Call via CloudTrail"]
+    detail = {
+      eventSource = ["s3.amazonaws.com"]
+      eventName   = ["PutBucketPublicAccessBlock", "DeleteBucketPublicAccessBlock"]
+      requestParameters = {
+        bucketName = [aws_s3_bucket.target_bucket.id]
+      }
+    }
+  })
+}
+
+resource "aws_cloudwatch_event_target" "s3_target" {
+  rule      = aws_cloudwatch_event_rule.s3_pab_rule.name
+  target_id = "InvokeRemediationLambdaS3"
+  arn       = aws_lambda_function.remediator.arn
+}
+
+resource "aws_lambda_permission" "allow_eventbridge_s3" {
+  statement_id  = "AllowExecutionFromEventBridgeS3"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.remediator.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.s3_pab_rule.arn
+}
+```
+
+</details>
 
 ---
 
@@ -72,7 +151,7 @@ Python 3.12 + `boto3`. Receives CloudTrail events from EventBridge and rolls bac
 
 - ♻️ **Anti-loop protection** — ignores events caused by its own IAM role, so the Lambda never triggers itself
 - 🎯 **Scoped to targets only** — acts exclusively on the configured Security Group and bucket
-- 🔁 **Idempotent** — if the resource is already compliant, it does nothing
+- 🔁 **Idempotent** — a compliant Security Group is left untouched; re-applying the S3 block does not change a compliant bucket
 - 📝 **Structured JSON logs** — who, from where, when, and what was fixed
 
 ### ⚙️ Configuration
@@ -338,6 +417,7 @@ aws-self-healing-cloud/
 ├── 🕵️ cloudtrail.tf       # Audit trail + log storage + bucket policy
 ├── 🔐 iam.tf              # Lambda execution role + least-privilege policy + log group
 ├── ⚡ lambda.tf           # Lambda packaging + deployment
+├── 🔀 eventbridge.tf      # Detection rules, Lambda targets + invoke permissions
 ├── 🐍 remediation.py      # Lambda auto-remediation engine
 ├── 📤 outputs.tf          # Exported resource identifiers
 ├── 🖼️ docs/               # Architecture diagram
@@ -367,6 +447,22 @@ terraform output
 | 🗄️ | **State file hygiene** | `*.tfstate` excluded from Git |
 | 🔏 | **Log integrity** | CloudTrail SHA-256 digests detect tampering |
 | 🔑 | **Least privilege** | Lambda role limited to target resources only |
+
+---
+
+## 🚀 Roadmap
+
+### ✅ Phase 1 — Hardened Baseline & Audit Layer
+
+- [x] 🧱 **Protected resources & audit trail** (`provider.tf`, `target_infra.tf`, `cloudtrail.tf`) — *done*
+
+### 🚧 Phase 2 — Detection & Auto-Remediation
+
+- [x] 🐍 **Lambda remediation engine** (`remediation.py`) — *done*
+- [x] 📦 **Lambda deployment** — auto-packaged and deployed by Terraform (`lambda.tf`) — *done*
+- [x] 🔀 **EventBridge rules → Lambda trigger** (`eventbridge.tf`) — *done*
+- [x] 🔐 **Least-privilege IAM role** scoped to target SG & bucket ARNs (`iam.tf`) — *done*
+- [ ] 💥 Live attack simulation + recovery timing in CloudWatch
 
 ---
 
