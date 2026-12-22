@@ -35,6 +35,25 @@
 
 ---
 
+## 📂 Repository Structure
+
+```text
+aws-self-healing-cloud/
+├── 📄 provider.tf         # Providers (aws, random, archive), region, tagging
+├── 🌐 target_infra.tf     # VPC, Default-Deny SG, hardened S3 bucket
+├── 🕵️ cloudtrail.tf       # Audit trail + log storage + bucket policy
+├── 🔐 iam.tf              # Lambda execution role + least-privilege policy + log group
+├── ⚡ lambda.tf           # Lambda packaging + deployment
+├── 🔀 eventbridge.tf      # Detection rules, Lambda targets + invoke permissions
+├── 🐍 remediation.py      # Lambda auto-remediation engine
+├── 📤 outputs.tf          # Exported resource identifiers
+├── 🖼️ docs/               # Architecture diagram + demo screenshots
+├── 🚫 .gitignore          # Keeps state files & build artifacts (*.zip) out of Git
+└── 📘 README.md
+```
+
+---
+
 ## 🧱 Protected Resources & Audit (`target_infra.tf`, `cloudtrail.tf`)
 
 The baseline defines what is protected and records control-plane API calls.
@@ -598,36 +617,6 @@ resource "aws_lambda_function" "remediator" {
 
 </details>
 
----
-
-## 📂 Repository Structure
-
-```text
-aws-self-healing-cloud/
-├── 📄 provider.tf         # Providers (aws, random, archive), region, tagging
-├── 🌐 target_infra.tf     # VPC, Default-Deny SG, hardened S3 bucket
-├── 🕵️ cloudtrail.tf       # Audit trail + log storage + bucket policy
-├── 🔐 iam.tf              # Lambda execution role + least-privilege policy + log group
-├── ⚡ lambda.tf           # Lambda packaging + deployment
-├── 🔀 eventbridge.tf      # Detection rules, Lambda targets + invoke permissions
-├── 🐍 remediation.py      # Lambda auto-remediation engine
-├── 📤 outputs.tf          # Exported resource identifiers
-├── 🖼️ docs/               # Architecture diagram + demo screenshots
-├── 🚫 .gitignore          # Keeps state files & build artifacts (*.zip) out of Git
-└── 📘 README.md
-```
-
----
-
-## 🛠️ Quick Start
-
-```powershell
-aws configure                # region: eu-north-1
-terraform init
-terraform plan
-terraform apply
-terraform output
-```
 
 ---
 
