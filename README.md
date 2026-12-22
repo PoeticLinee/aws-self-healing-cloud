@@ -658,9 +658,9 @@ terraform output
 Both protected resources were deliberately misconfigured from the CLI (as the `terraform-admin` IAM user) to verify the whole chain: **CloudTrail ➜ EventBridge ➜ Lambda ➜ auto-fix**.
 
 
-> Measured on 2026-12-21, one run per scenario (before the exact-ARN anti-loop and selective SG updates). CloudTrail `event_time` has one-second precision, so times are approximate. [Scenario 1 , Scenario 2]
+> Scenarios 1 & 2 were measured on 2026-12-21 (before the exact-ARN anti-loop and selective SG updates). CloudTrail `event_time` has one-second precision, so times are approximate.
 >
-> Re-verified S3 on 2026-12-22 after switching to exact `sessionIssuer.arn` [Scenario 3].
+> Re-verified S3 on 2026-12-22 after switching to exact `sessionIssuer.arn` matching (~6 s fix, `551.65 ms` runtime + `464.99 ms` cold start, self-action skipped in `1.74 ms`). Scenario 3 (selective SG) was also recorded on 2026-12-22.
 
 ### ⏱️ Results
 
