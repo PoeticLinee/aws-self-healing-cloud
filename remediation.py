@@ -8,6 +8,8 @@ s3_client = boto3.client("s3")
 TARGET_SG_ID = os.environ["TARGET_SG_ID"]
 TARGET_BUCKET_NAME = os.environ["TARGET_BUCKET_NAME"]
 LAMBDA_ROLE_ARN = os.environ["LAMBDA_ROLE_ARN"]
+RISKY_PORTS = {22, 3389}
+
 
 def is_self_action(user_identity):
     if user_identity.get("type") != "AssumedRole":
@@ -15,6 +17,7 @@ def is_self_action(user_identity):
 
     session_issuer = (user_identity.get("sessionContext") or {}).get("sessionIssuer") or {}
     return session_issuer.get("arn") == LAMBDA_ROLE_ARN
+
 
 def lambda_handler(event, context):
     detail = event.get("detail") or {}
@@ -37,6 +40,59 @@ def lambda_handler(event, context):
 
     return {"statusCode": 200, "body": f"Processed {event_name}"}
 
+
+def covers_risky_port(rule):
+    protocol = str(rule.get("IpProtocol", ""))
+    if protocol == "-1":
+        return True
+
+    if protocol not in ("tcp", "udp"):
+        return False
+
+    from_port = rule.get("FromPort")
+    to_port = rule.get("ToPort")
+    if from_port is None or to_port is None:
+        return False
+
+    return any(from_port <= port <= to_port for port in RISKY_PORTS)
+
+
+def find_risky_permissions(ip_permissions):
+    risky = []
+
+    for rule in ip_permissions:
+        if not covers_risky_port(rule):
+            continue
+
+        bad_ipv4 = [
+            {"CidrIp": r["CidrIp"]}
+            for r in rule.get("IpRanges", [])
+            if r.get("CidrIp") == "0.0.0.0/0"
+        ]
+        bad_ipv6 = [
+            {"CidrIpv6": r["CidrIpv6"]}
+            for r in rule.get("Ipv6Ranges", [])
+            if r.get("CidrIpv6") == "::/0"
+        ]
+
+        if not bad_ipv4 and not bad_ipv6:
+            continue
+
+        entry = {"IpProtocol": rule["IpProtocol"]}
+        if "FromPort" in rule:
+            entry["FromPort"] = rule["FromPort"]
+        if "ToPort" in rule:
+            entry["ToPort"] = rule["ToPort"]
+        if bad_ipv4:
+            entry["IpRanges"] = bad_ipv4
+        if bad_ipv6:
+            entry["Ipv6Ranges"] = bad_ipv6
+
+        risky.append(entry)
+
+    return risky
+
+
 def remediate_security_group(detail, actor_arn, source_ip, event_time):
     group_id = (detail.get("requestParameters") or {}).get("groupId")
     if group_id != TARGET_SG_ID:
@@ -44,14 +100,22 @@ def remediate_security_group(detail, actor_arn, source_ip, event_time):
 
     response = ec2_client.describe_security_groups(GroupIds=[group_id])
     current_permissions = response["SecurityGroups"][0].get("IpPermissions", [])
+    risky_permissions = find_risky_permissions(current_permissions)
 
-    if not current_permissions:
-        print(f"No inbound rules found on {group_id}; already compliant.")
+    if not risky_permissions:
+        print(json.dumps({
+            "status": "NO_RISKY_RULES_FOUND",
+            "resource_type": "EC2_SECURITY_GROUP",
+            "resource_id": group_id,
+            "actor_arn": actor_arn,
+            "source_ip": source_ip,
+            "event_time": event_time
+        }))
         return
 
     ec2_client.revoke_security_group_ingress(
         GroupId=group_id,
-        IpPermissions=current_permissions
+        IpPermissions=risky_permissions
     )
 
     print(json.dumps({
@@ -62,13 +126,13 @@ def remediate_security_group(detail, actor_arn, source_ip, event_time):
         "actor_arn": actor_arn,
         "source_ip": source_ip,
         "event_time": event_time,
-        "revoked_rules": current_permissions,
-        "action_taken": "Revoked unauthorized inbound rules to restore Default Deny"
+        "revoked_rules": risky_permissions,
+        "action_taken": "Revoked public (0.0.0.0/0 or ::/0) high-risk inbound rules (SSH/RDP/all-traffic)"
     }, default=str))
+
 
 def remediate_s3_public_access(detail, event_name, actor_arn, source_ip, event_time):
     bucket_name = (detail.get("requestParameters") or {}).get("bucketName")
-
     if bucket_name != TARGET_BUCKET_NAME:
         return
 
