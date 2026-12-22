@@ -17,6 +17,7 @@ resource "aws_lambda_function" "remediator" {
     variables = {
       TARGET_SG_ID       = aws_security_group.target_sg.id
       TARGET_BUCKET_NAME = aws_s3_bucket.target_bucket.id
+      LAMBDA_ROLE_ARN    = aws_iam_role.lambda_exec_role.arn
     }
   }
 

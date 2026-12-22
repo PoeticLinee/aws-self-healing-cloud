@@ -2,21 +2,29 @@ import json
 import os
 import boto3
 
-ec2_client=boto3.client("ec2")
-s3_client=boto3.client("s3")
+ec2_client = boto3.client("ec2")
+s3_client = boto3.client("s3")
 
-TARGET_SG_ID=os.environ["TARGET_SG_ID"]
-TARGET_BUCKET_NAME=os.environ["TARGET_BUCKET_NAME"]
-LAMBDA_ROLE_NAME="self-healing-lambda-role"
+TARGET_SG_ID = os.environ["TARGET_SG_ID"]
+TARGET_BUCKET_NAME = os.environ["TARGET_BUCKET_NAME"]
+LAMBDA_ROLE_ARN = os.environ["LAMBDA_ROLE_ARN"]
+
+def is_self_action(user_identity):
+    if user_identity.get("type") != "AssumedRole":
+        return False
+
+    session_issuer = (user_identity.get("sessionContext") or {}).get("sessionIssuer") or {}
+    return session_issuer.get("arn") == LAMBDA_ROLE_ARN
 
 def lambda_handler(event, context):
     detail = event.get("detail") or {}
     event_name = detail.get("eventName", "UnknownEvent")
-    actor_arn = (detail.get("userIdentity") or {}).get("arn", "UnknownActor")
+    user_identity = detail.get("userIdentity") or {}
+    actor_arn = user_identity.get("arn", "UnknownActor")
     source_ip = detail.get("sourceIPAddress", "UnknownIP")
     event_time = detail.get("eventTime", "UnknownTime")
 
-    if LAMBDA_ROLE_NAME in actor_arn:
+    if is_self_action(user_identity):
         print(f"Skipping self-action for event '{event_name}' triggered by '{actor_arn}'")
         return {"statusCode": 200, "body": "Ignored self-triggered event"}
 
