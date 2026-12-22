@@ -668,6 +668,7 @@ Both protected resources were deliberately misconfigured from the CLI (as the `t
 | :--- | :---: | :---: | :---: | :---: |
 | 🪣 S3 Public Access Block disabled | 13:11:38 | 13:11:46.677 | **~9 s** | 583 ms (+589 ms cold start) |
 | 🔥 SSH (22) opened to `0.0.0.0/0` | 13:17:22 | 13:17:26.964 | **~5 s** | 749 ms (+600 ms cold start) |
+| 🛡️ Selective SG: `443` kept, `22` revoked | 12:49:06 (`443`) / 12:49:32 (`22`) | 12:49:09.744 / 12:49:34.739 | **~4 s** (`443` check) / **~3 s** (`22` fix) | 450 ms (+481 ms cold) / 540 ms (warm) |
 
 > Measured on 2026-12-21, one run per scenario. CloudTrail `event_time` has one-second precision, so times are approximate.
 
@@ -716,6 +717,28 @@ AWS confirms the rule was created (`"Return": true`). Both checks return `[]`: t
 **CloudWatch Logs:** `revoked_rules` contains exactly the rule that was added (TCP 22 from `0.0.0.0/0`).
 
 ![CloudWatch log of the Security Group remediation](docs/demo-cloudwatch-sg.png)
+
+### 🛡️ Scenario 3: selective SG rollback (HTTPS `443` kept, SSH `22` revoked)
+
+```powershell
+aws ec2 authorize-security-group-ingress --group-id sg-0464177fb261c8ccd --protocol tcp --port 443 --cidr 0.0.0.0/0 --query "{Return:Return,Port:SecurityGroupRules[0].FromPort,Cidr:SecurityGroupRules[0].CidrIpv4}"
+
+Start-Sleep -Seconds 15
+
+aws ec2 authorize-security-group-ingress --group-id sg-0464177fb261c8ccd --protocol tcp --port 22 --cidr 0.0.0.0/0 --query "{Return:Return,Port:SecurityGroupRules[0].FromPort,Cidr:SecurityGroupRules[0].CidrIpv4}"
+
+Start-Sleep -Seconds 25
+
+aws ec2 describe-security-groups --group-ids sg-0464177fb261c8ccd --query "SecurityGroups[0].IpPermissions"
+```
+
+The final check leaves only TCP `443` intact while TCP `22` is automatically removed.
+
+![Selective Security Group rollback in PowerShell](docs/demo-sg-selective.png)
+
+**CloudWatch Logs:** the `443` invocation logs `NO_RISKY_RULES_FOUND` (cold start, `449.56 ms` + `480.89 ms` init), while the `22` invocation reuses the warm container (`540.03 ms`, no cold start) and revokes only TCP `22` from `0.0.0.0/0`.
+
+![CloudWatch log of selective Security Group remediation](docs/demo-cloudwatch-selective.png)
 
 ---
 
