@@ -658,9 +658,9 @@ terraform output
 Both protected resources were deliberately misconfigured from the CLI (as the `terraform-admin` IAM user) to verify the whole chain: **CloudTrail ➜ EventBridge ➜ Lambda ➜ auto-fix**.
 
 
-> Measured on 2026-12-21, one run per scenario (before the exact-ARN anti-loop and selective SG updates). CloudTrail `event_time` has one-second precision, so times are approximate.
+> Measured on 2026-12-21, one run per scenario (before the exact-ARN anti-loop and selective SG updates). CloudTrail `event_time` has one-second precision, so times are approximate. [Scenario 1 , Scenario 2]
 >
-> Re-verified S3 on 2026-12-22 after switching to exact `sessionIssuer.arn` matching: remediation logged in **~6 s** (`551.65 ms` runtime + `464.99 ms` cold start), self-action skipped in **`1.74 ms`**.
+> Re-verified S3 on 2026-12-22 after switching to exact `sessionIssuer.arn` [Scenario 3].
 
 ### ⏱️ Results
 
@@ -670,7 +670,6 @@ Both protected resources were deliberately misconfigured from the CLI (as the `t
 | 🔥 SSH (22) opened to `0.0.0.0/0` | 13:17:22 | 13:17:26.964 | **~5 s** | 749 ms (+600 ms cold start) |
 | 🛡️ Selective SG: `443` kept, `22` revoked | 12:49:06 (`443`) / 12:49:32 (`22`) | 12:49:09.744 / 12:49:34.739 | **~4 s** (`443` check) / **~3 s** (`22` fix) | 450 ms (+481 ms cold) / 540 ms (warm) |
 
-> Measured on 2026-12-21, one run per scenario. CloudTrail `event_time` has one-second precision, so times are approximate.
 
 ### ⚡ Lambda triggers
 
