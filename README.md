@@ -63,7 +63,7 @@ The baseline defines what is protected and records control-plane API calls.
 | 🌍 | **Provider & Governance** | `provider.tf` | Pinned versions, `default_tags`, scoped region |
 | 🔥 | **Network & Firewall** | `target_infra.tf` | VPC `10.0.0.0/16` + Security Group with **Default Deny** |
 | 🪣 | **Data Protection** | `target_infra.tf` | S3 bucket with all **4 Public Access Block** layers |
-| 🕵️ | **Control-Plane Audit** | `cloudtrail.tf` | CloudTrail + least-privilege log bucket + **SHA-256 validation** |
+| 🕵️ | **Control-Plane Audit** | `cloudtrail.tf` | CloudTrail + least-privilege log bucket (`aws:SourceArn`) + **SHA-256 validation** |
 
 <details>
 <summary><b>👨‍💻 Show full source code (<code>target_infra.tf</code>)</b></summary>
@@ -122,6 +122,12 @@ resource "aws_s3_bucket_public_access_block" "target_bucket_pab" {
 
 ```hcl
 data "aws_caller_identity" "current" {}
+data "aws_region" "current" {}
+
+locals {
+  trail_name = "self-healing-audit-trail"
+  trail_arn  = "arn:aws:cloudtrail:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:trail/${local.trail_name}"
+}
 
 resource "aws_s3_bucket" "trail_bucket" {
   bucket        = "self-healing-cloudtrail-${random_id.suffix.hex}"
@@ -151,6 +157,11 @@ resource "aws_s3_bucket_policy" "trail_bucket_policy" {
         }
         Action   = "s3:GetBucketAcl"
         Resource = aws_s3_bucket.trail_bucket.arn
+        Condition = {
+          StringEquals = {
+            "aws:SourceArn" = local.trail_arn
+          }
+        }
       },
       {
         Sid    = "AWSCloudTrailWrite"
@@ -162,7 +173,8 @@ resource "aws_s3_bucket_policy" "trail_bucket_policy" {
         Resource = "${aws_s3_bucket.trail_bucket.arn}/AWSLogs/${data.aws_caller_identity.current.account_id}/*"
         Condition = {
           StringEquals = {
-            "s3:x-amz-acl" = "bucket-owner-full-control"
+            "s3:x-amz-acl"  = "bucket-owner-full-control"
+            "aws:SourceArn" = local.trail_arn
           }
         }
       }
@@ -171,7 +183,7 @@ resource "aws_s3_bucket_policy" "trail_bucket_policy" {
 }
 
 resource "aws_cloudtrail" "main_trail" {
-  name                          = "self-healing-audit-trail"
+  name                          = local.trail_name
   s3_bucket_name                = aws_s3_bucket.trail_bucket.id
   include_global_service_events = true
   is_multi_region_trail         = false
@@ -281,16 +293,16 @@ Python 3.12 + `boto3`. Receives CloudTrail events from EventBridge and rolls bac
 
 | 🚨 Event | 🎯 Target | 🛠️ Automatic Action |
 | :--- | :--- | :--- |
-| `AuthorizeSecurityGroupIngress` | 🔥 Security Group | Revokes **all** inbound rules → back to **Default Deny** |
+| `AuthorizeSecurityGroupIngress` | 🔥 Security Group | Revokes **only public** (`0.0.0.0/0`, `::/0`) rules covering ports `22`, `3389`, or all traffic (`-1`) |
 | `PutBucketPublicAccessBlock` | 🪣 S3 Bucket | Restores all 4 protections to `True` |
 | `DeleteBucketPublicAccessBlock` | 🪣 S3 Bucket | Restores all 4 protections to `True` |
 
 ### 🧠 Smart by design
 
-- ♻️ **Anti-loop protection** — ignores events caused by its own IAM role, so the Lambda never triggers itself
+- ♻️ **Exact anti-loop protection** — verifies `type == "AssumedRole"` and matches `sessionContext.sessionIssuer.arn` against `LAMBDA_ROLE_ARN` (prevents substring and session-name spoofing)
 - 🎯 **Scoped to targets only** — acts exclusively on the configured Security Group and bucket
-- 🔁 **Idempotent** — a compliant Security Group is left untouched; re-applying the S3 block does not change a compliant bucket
-- 📝 **Structured JSON logs** — who, from where, when, and what was fixed
+- 🔁 **Selective & idempotent** — non-risky SG rules (e.g. `443` or internal CIDRs) stay untouched; re-applying the S3 block leaves a compliant bucket unchanged
+- 📝 **Structured JSON logs** — who, from where, when, and what was fixed (or `NO_RISKY_RULES_FOUND` when nothing risky was found)
 
 ### ⚙️ Configuration
 
@@ -298,6 +310,7 @@ Python 3.12 + `boto3`. Receives CloudTrail events from EventBridge and rolls bac
 | :--- | :--- |
 | `TARGET_SG_ID` | 🔥 Security Group to protect |
 | `TARGET_BUCKET_NAME` | 🪣 S3 bucket to protect |
+| `LAMBDA_ROLE_ARN` | 🔐 Exact IAM role ARN used by the anti-loop check |
 
 ### 🧾 Example incident log
 
@@ -309,7 +322,16 @@ Python 3.12 + `boto3`. Receives CloudTrail events from EventBridge and rolls bac
   "trigger_event": "AuthorizeSecurityGroupIngress",
   "actor_arn": "arn:aws:iam::123456789012:user/someone",
   "source_ip": "203.0.113.10",
-  "action_taken": "Revoked unauthorized inbound rules to restore Default Deny"
+  "event_time": "2026-12-22T12:05:58Z",
+  "revoked_rules": [
+    {
+      "IpProtocol": "tcp",
+      "FromPort": 22,
+      "ToPort": 22,
+      "IpRanges": [{ "CidrIp": "0.0.0.0/0" }]
+    }
+  ],
+  "action_taken": "Revoked public (0.0.0.0/0 or ::/0) high-risk inbound rules (SSH/RDP/all-traffic)"
 }
 ```
 
@@ -497,7 +519,7 @@ The Lambda runs with its own dedicated role — it can touch **only** the two pr
 - 🚫 **No wildcards on write actions** — every change permission is pinned to a single ARN
 - 🔗 **No hardcoded ARNs** — resources are referenced directly in Terraform
 - 🗑️ **7-day log retention** — keeps logs useful and storage costs near zero
-- 🧩 **Role name is shared with the anti-loop check** in `remediation.py`
+- 🧩 **Role ARN injected into anti-loop check** — passed via `LAMBDA_ROLE_ARN` in `lambda.tf`, with no hardcoded role names in Python
 
 <details>
 <summary><b>👨‍💻 Show full source code (<code>iam.tf</code>)</b></summary>
@@ -577,7 +599,7 @@ No manual zipping or console uploads — Terraform packages and deploys the func
 | :-: | :--- | :--- |
 | 🗜️ | **Package** | `archive` provider zips `remediation.py` automatically |
 | 🔄 | **Redeploy on change** | `source_code_hash` triggers an update only when the code changes |
-| 🔗 | **Wire-up** | SG ID & bucket name injected as environment variables straight from Terraform resources |
+| 🔗 | **Wire-up** | SG ID, bucket name & Lambda role ARN injected as environment variables straight from Terraform resources |
 | ⏱️ | **Runtime** | Python 3.12 · handler `remediation.lambda_handler` · 15s timeout |
 | 🧱 | **Safe ordering** | `depends_on` creates the log group and IAM policy **before** the function |
 
@@ -617,12 +639,28 @@ resource "aws_lambda_function" "remediator" {
 
 </details>
 
+---
+
+## 🛠️ Quick Start
+
+```powershell
+aws configure                # region: eu-north-1
+terraform init
+terraform plan
+terraform apply
+terraform output
+```
 
 ---
 
 ## 💥 Live Attack Simulation
 
 Both protected resources were deliberately misconfigured from the CLI (as the `terraform-admin` IAM user) to verify the whole chain: **CloudTrail ➜ EventBridge ➜ Lambda ➜ auto-fix**.
+
+
+> Measured on 2026-12-21, one run per scenario (before the exact-ARN anti-loop and selective SG updates). CloudTrail `event_time` has one-second precision, so times are approximate.
+>
+> Re-verified S3 on 2026-12-22 after switching to exact `sessionIssuer.arn` matching: remediation logged in **~6 s** (`551.65 ms` runtime + `464.99 ms` cold start), self-action skipped in **`1.74 ms`**.
 
 ### ⏱️ Results
 
@@ -689,6 +727,8 @@ AWS confirms the rule was created (`"Return": true`). Both checks return `[]`: t
 | 🗄️ | **State file hygiene** | `*.tfstate` excluded from Git |
 | 🔏 | **Log integrity** | CloudTrail SHA-256 digests detect tampering |
 | 🔑 | **Least privilege** | Lambda role limited to target resources only |
+| 🛡️ | **Confused-deputy protection** | `aws:SourceArn` on CloudTrail S3 policy & `source_arn` on Lambda permissions |
+| ♻️ | **Exact anti-loop guard** | Verifies `AssumedRole` + exact `sessionIssuer.arn` instead of substring matching |
 
 ---
 
