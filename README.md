@@ -1,17 +1,18 @@
 # 🛡️ Self-Healing Cloud Infrastructure (AWS + Terraform)
 
-[![Terraform](https://img.shields.io/badge/Terraform-1.5%2B-7B42BC?style=for-the-badge&logo=terraform&logoColor=white)](https://www.terraform.io/)
+[![Terraform](https://img.shields.io/badge/Terraform-1.5%2B-7B42BC?style=for-the-badge&logo=terraform&logoColor=white)]([https://www.terraform.io/](https://www.terraform.io/))
 [![AWS](https://img.shields.io/badge/AWS-eu--north--1-FF9900?style=for-the-badge&logo=amazonaws&logoColor=white)](https://aws.amazon.com/)
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![Lambda](https://img.shields.io/badge/AWS_Lambda-boto3-FF9900?style=for-the-badge&logo=awslambda&logoColor=white)](https://aws.amazon.com/lambda/)
 
 ![Phase 1](https://img.shields.io/badge/Phase_1-Completed_✅-10B981?style=flat-square)
 ![Phase 2](https://img.shields.io/badge/Phase_2-Completed_✅-10B981?style=flat-square)
+![Phase 3](https://img.shields.io/badge/Phase_3-In_Progress_🚧-F59E0B?style=flat-square)
 ![Free Tier](https://img.shields.io/badge/AWS-Free_Tier-3B82F6?style=flat-square)
 ![IaC](https://img.shields.io/badge/100%25-Infrastructure_as_Code-7B42BC?style=flat-square)
 
 > ⚡ **Event-driven cloud security remediation lab.**
-> Someone opens SSH to the world or turns off S3 protection? The infrastructure **fixes itself** — in seconds.
+> Someone opens SSH to the world or turns off S3 protection? The infrastructure **fixes itself** — in seconds — and **emails you** the forensic report.
 
 ---
 
@@ -20,7 +21,8 @@
 | 😱 Problem | 💡 Solution |
 | :--- | :--- |
 | Human errors & stolen credentials create misconfigurations (`0.0.0.0/0`, public S3) | 🔍 Watch every control-plane API call in real time |
-| Manual alert triage = dangerous delay | 🤖 Auto-rollback with serverless Python |
+| Manual alert triage = dangerous delay | 🤖 Auto-rollback with serverless Python + instant SNS email alert |
+| Silent automation failures drop events | 📬 SQS Dead-Letter Queue (14-day retention) + CloudWatch error alarm |
 | Hard-to-audit "click-ops" | 📜 Everything defined as Terraform code |
 
 ---
@@ -29,9 +31,13 @@
 
 ![AWS Self-Healing Cloud Architecture](docs/architecture.png)
 
-**Flow in 6 steps:**
+**Happy path:**
 
-`⚠️ Misconfiguration` ➜ `📡 CloudTrail` ➜ `🔀 EventBridge` ➜ `⚡ Lambda` ➜ `🔧 Auto-fix` ➜ `📝 CloudWatch Logs`
+`⚠️ Misconfiguration` ➜ `📡 CloudTrail` ➜ `🔀 EventBridge` ➜ `⚡ Lambda` ➜ `🔧 Auto-fix` ➜ `📝 CloudWatch Logs` + `📧 SNS Email Alert`
+
+**Failure path:**
+
+`❌ Lambda error` ➜ `📬 SQS DLQ (14d)` + `🚨 CloudWatch Alarm` ➜ `📧 SNS Email Alert`
 
 ---
 
@@ -40,15 +46,17 @@
 ```text
 aws-self-healing-cloud/
 ├── 📄 provider.tf         # Providers (aws, random, archive), region, tagging
+├── ⚙️ variables.tf        # Sensitive alert_email input variable (local terraform.tfvars is gitignored)
 ├── 🌐 target_infra.tf     # VPC, Default-Deny SG, hardened S3 bucket
 ├── 🕵️ cloudtrail.tf       # Audit trail + log storage + bucket policy
+├── 🚨 alerting.tf         # SNS topic & email subscription, SQS DLQ, CloudWatch error alarm
 ├── 🔐 iam.tf              # Lambda execution role + least-privilege policy + log group
-├── ⚡ lambda.tf           # Lambda packaging + deployment
+├── ⚡ lambda.tf           # Lambda packaging, DLQ config, env vars & deployment (256 MB)
 ├── 🔀 eventbridge.tf      # Detection rules, Lambda targets + invoke permissions
-├── 🐍 remediation.py      # Lambda auto-remediation engine
+├── 🐍 remediation.py      # Lambda auto-remediation & SNS alerting engine
 ├── 📤 outputs.tf          # Exported resource identifiers
 ├── 🖼️ docs/               # Architecture diagram + demo screenshots
-├── 🚫 .gitignore          # Keeps state files & build artifacts (*.zip) out of Git
+├── 🚫 .gitignore          # Keeps state files, build artifacts (*.zip), and *.tfvars out of Git
 └── 📘 README.md
 ```
 
@@ -195,7 +203,6 @@ resource "aws_cloudtrail" "main_trail" {
 
 </details>
 
-
 ---
 
 ## 🔀 Event Detection (`eventbridge.tf`)
@@ -287,22 +294,23 @@ resource "aws_lambda_permission" "allow_eventbridge_s3" {
 
 ## 🤖 Remediation Engine (`remediation.py`)
 
-Python 3.12 + `boto3`. Receives CloudTrail events from EventBridge and rolls back unauthorized changes.
+Python 3.12 + `boto3`. Receives CloudTrail events from EventBridge, rolls back unauthorized changes, logs structured JSON, and sends an SNS email alert.
 
 ### 🎬 What it reacts to
 
 | 🚨 Event | 🎯 Target | 🛠️ Automatic Action |
 | :--- | :--- | :--- |
-| `AuthorizeSecurityGroupIngress` | 🔥 Security Group | Revokes **only public** (`0.0.0.0/0`, `::/0`) rules covering ports `22`, `3389`, or all traffic (`-1`) |
-| `PutBucketPublicAccessBlock` | 🪣 S3 Bucket | Restores all 4 protections to `True` |
-| `DeleteBucketPublicAccessBlock` | 🪣 S3 Bucket | Restores all 4 protections to `True` |
+| `AuthorizeSecurityGroupIngress` | 🔥 Security Group | Revokes **only public** (`0.0.0.0/0`, `::/0`) rules covering ports `22`, `3389`, or all traffic (`-1`) + sends SNS alert |
+| `PutBucketPublicAccessBlock` | 🪣 S3 Bucket | Restores all 4 protections to `True` + sends SNS alert |
+| `DeleteBucketPublicAccessBlock` | 🪣 S3 Bucket | Restores all 4 protections to `True` + sends SNS alert |
 
 ### 🧠 Smart by design
 
 - ♻️ **Exact anti-loop protection** — verifies `type == "AssumedRole"` and matches `sessionContext.sessionIssuer.arn` against `LAMBDA_ROLE_ARN` (prevents substring and session-name spoofing)
 - 🎯 **Scoped to targets only** — acts exclusively on the configured Security Group and bucket
 - 🔁 **Selective & idempotent** — non-risky SG rules (e.g. `443` or internal CIDRs) stay untouched; re-applying the S3 block leaves a compliant bucket unchanged
-- 📝 **Structured JSON logs** — who, from where, when, and what was fixed (or `NO_RISKY_RULES_FOUND` when nothing risky was found)
+- 📧 **Alert only on real remediations** — `Skipping self-action` and `NO_RISKY_RULES_FOUND` never spam your inbox; SNS subjects are clipped to the 100-char limit
+- 📝 **Log-before-alert & fail-loud** — structured JSON is written to CloudWatch before calling `sns:Publish`; SNS errors are intentionally not swallowed so failed deliveries trigger the alarm and route to SQS DLQ
 
 ### ⚙️ Configuration
 
@@ -311,6 +319,7 @@ Python 3.12 + `boto3`. Receives CloudTrail events from EventBridge and rolls bac
 | `TARGET_SG_ID` | 🔥 Security Group to protect |
 | `TARGET_BUCKET_NAME` | 🪣 S3 bucket to protect |
 | `LAMBDA_ROLE_ARN` | 🔐 Exact IAM role ARN used by the anti-loop check |
+| `SNS_TOPIC_ARN` | 📧 SNS topic receiving remediation incident alerts |
 
 ### 🧾 Example incident log
 
@@ -322,7 +331,7 @@ Python 3.12 + `boto3`. Receives CloudTrail events from EventBridge and rolls bac
   "trigger_event": "AuthorizeSecurityGroupIngress",
   "actor_arn": "arn:aws:iam::123456789012:user/someone",
   "source_ip": "203.0.113.10",
-  "event_time": "2026-12-22T12:05:58Z",
+  "event_time": "2026-12-23T11:42:01Z",
   "revoked_rules": [
     {
       "IpProtocol": "tcp",
@@ -345,10 +354,12 @@ import boto3
 
 ec2_client = boto3.client("ec2")
 s3_client = boto3.client("s3")
+sns_client = boto3.client("sns")
 
 TARGET_SG_ID = os.environ["TARGET_SG_ID"]
 TARGET_BUCKET_NAME = os.environ["TARGET_BUCKET_NAME"]
 LAMBDA_ROLE_ARN = os.environ["LAMBDA_ROLE_ARN"]
+SNS_TOPIC_ARN = os.environ["SNS_TOPIC_ARN"]
 RISKY_PORTS = {22, 3389}
 
 
@@ -358,6 +369,14 @@ def is_self_action(user_identity):
 
     session_issuer = (user_identity.get("sessionContext") or {}).get("sessionIssuer") or {}
     return session_issuer.get("arn") == LAMBDA_ROLE_ARN
+
+
+def send_alert(subject, incident):
+    sns_client.publish(
+        TopicArn=SNS_TOPIC_ARN,
+        Subject=subject[:100],
+        Message=json.dumps(incident, indent=2, default=str)
+    )
 
 
 def lambda_handler(event, context):
@@ -459,7 +478,7 @@ def remediate_security_group(detail, actor_arn, source_ip, event_time):
         IpPermissions=risky_permissions
     )
 
-    print(json.dumps({
+    incident = {
         "alert": "SECURITY_INCIDENT_REMEDIATED",
         "resource_type": "EC2_SECURITY_GROUP",
         "resource_id": group_id,
@@ -469,7 +488,9 @@ def remediate_security_group(detail, actor_arn, source_ip, event_time):
         "event_time": event_time,
         "revoked_rules": risky_permissions,
         "action_taken": "Revoked public (0.0.0.0/0 or ::/0) high-risk inbound rules (SSH/RDP/all-traffic)"
-    }, default=str))
+    }
+    print(json.dumps(incident, default=str))
+    send_alert(f"[AWS Self-Healing] SG remediated: {group_id}", incident)
 
 
 def remediate_s3_public_access(detail, event_name, actor_arn, source_ip, event_time):
@@ -487,7 +508,7 @@ def remediate_s3_public_access(detail, event_name, actor_arn, source_ip, event_t
         }
     )
 
-    print(json.dumps({
+    incident = {
         "alert": "SECURITY_INCIDENT_REMEDIATED",
         "resource_type": "S3_BUCKET",
         "resource_id": bucket_name,
@@ -496,7 +517,127 @@ def remediate_s3_public_access(detail, event_name, actor_arn, source_ip, event_t
         "source_ip": source_ip,
         "event_time": event_time,
         "action_taken": "Restored all 4 S3 Public Access Block protections to True"
-    }))
+    }
+    print(json.dumps(incident))
+    send_alert(f"[AWS Self-Healing] S3 remediated: {bucket_name}", incident)
+```
+
+</details>
+
+---
+
+## 📧 Alerting & Resilience (`alerting.tf`, `variables.tf`)
+
+Auto-remediation shouldn't happen silently — and failed invocations shouldn't disappear. This layer adds real-time email alerts, a dead-letter queue for failed async events, and an error alarm.
+
+| | Component | Resource | Purpose |
+| :-: | :--- | :--- | :--- |
+| 📧 | **SNS Topic & Subscription** | `self-healing-security-alerts` | Emails structured JSON incident reports & CloudWatch alarm notifications |
+| 📬 | **SQS Dead-Letter Queue** | `self-healing-lambda-dlq` | Captures failed async Lambda events with **14-day retention** & **SSE-SQS** encryption |
+| 🚨 | **CloudWatch Alarm** | `self-healing-lambda-errors` | Alerts on `Errors >= 1` within 60s (`treat_missing_data = "notBreaching"`) |
+| 🔐 | **SNS Topic Policy** | `security_alerts_policy` | Retains owner control & scopes `cloudwatch.amazonaws.com` via `aws:SourceArn` |
+| 🙈 | **Sensitive Variable** | `alert_email` (`variables.tf`) | Masks recipient email in Terraform output; real value stays in gitignored `terraform.tfvars` |
+
+### ✨ Highlights
+
+- 🔒 **Zero email leaks in Git** — `alert_email` is marked `sensitive = true` and loaded from local `terraform.tfvars` (`*.tfvars` excluded via `.gitignore`)
+- 🛡️ **Confused-deputy protection on SNS** — only our `self-healing-lambda-errors` alarm ARN can publish via `cloudwatch.amazonaws.com`
+- 💸 **Free-Tier friendly encryption** — SQS uses free SSE-SQS (`sqs_managed_sse_enabled = true`), and SNS skips `alias/aws/sns` so CloudWatch Alarms can publish without paying for a KMS CMK
+- 🟢 **No false `INSUFFICIENT_DATA` alarms** — `treat_missing_data = "notBreaching"` keeps the alarm `OK` during quiet periods
+
+<details>
+<summary><b>👨‍💻 Show full source code (<code>variables.tf</code>)</b></summary>
+
+```hcl
+variable "alert_email" {
+  description = "Email address receiving SNS security remediation and Lambda error alerts"
+  type        = string
+  sensitive   = true
+}
+```
+
+</details>
+
+<details>
+<summary><b>👨‍💻 Show full source code (<code>alerting.tf</code>)</b></summary>
+
+```hcl
+resource "aws_sns_topic" "security_alerts" {
+  name = "self-healing-security-alerts"
+}
+
+resource "aws_sns_topic_subscription" "email_alert" {
+  topic_arn = aws_sns_topic.security_alerts.arn
+  protocol  = "email"
+  endpoint  = var.alert_email
+}
+
+resource "aws_sqs_queue" "lambda_dlq" {
+  name                      = "self-healing-lambda-dlq"
+  message_retention_seconds = 1209600
+  sqs_managed_sse_enabled   = true
+}
+
+resource "aws_cloudwatch_metric_alarm" "lambda_errors" {
+  alarm_name          = "self-healing-lambda-errors"
+  alarm_description   = "Triggers when self-healing-remediator Lambda encounters execution errors"
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  evaluation_periods  = 1
+  metric_name         = "Errors"
+  namespace           = "AWS/Lambda"
+  period              = 60
+  statistic           = "Sum"
+  threshold           = 1
+  treat_missing_data  = "notBreaching"
+
+  dimensions = {
+    FunctionName = aws_lambda_function.remediator.function_name
+  }
+
+  alarm_actions = [aws_sns_topic.security_alerts.arn]
+}
+
+resource "aws_sns_topic_policy" "security_alerts_policy" {
+  arn = aws_sns_topic.security_alerts.arn
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid    = "AllowAccountOwnerManagementAndPublish"
+        Effect = "Allow"
+        Principal = {
+          AWS = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:root"
+        }
+        Action = [
+          "sns:GetTopicAttributes",
+          "sns:SetTopicAttributes",
+          "sns:AddPermission",
+          "sns:RemovePermission",
+          "sns:DeleteTopic",
+          "sns:Subscribe",
+          "sns:ListSubscriptionsByTopic",
+          "sns:Publish"
+        ]
+        Resource = aws_sns_topic.security_alerts.arn
+      },
+      {
+        Sid    = "AllowCloudWatchAlarmPublish"
+        Effect = "Allow"
+        Principal = {
+          Service = "cloudwatch.amazonaws.com"
+        }
+        Action   = "sns:Publish"
+        Resource = aws_sns_topic.security_alerts.arn
+        Condition = {
+          StringEquals = {
+            "aws:SourceArn" = aws_cloudwatch_metric_alarm.lambda_errors.arn
+          }
+        }
+      }
+    ]
+  })
+}
 ```
 
 </details>
@@ -505,7 +646,7 @@ def remediate_s3_public_access(detail, event_name, actor_arn, source_ip, event_t
 
 ## 🔐 Identity & Permissions (`iam.tf`)
 
-The Lambda runs with its own dedicated role — it can touch **only** the two protected resources, nothing else.
+The Lambda runs with its own dedicated role — every write/publish action is pinned to a single resource ARN.
 
 | | Permission | Scope | Why |
 | :-: | :--- | :--- | :--- |
@@ -513,10 +654,12 @@ The Lambda runs with its own dedicated role — it can touch **only** the two pr
 | 🔎 | `ec2:DescribeSecurityGroups` | `*` *(AWS requires it)* | Read current rules |
 | 🔥 | `ec2:RevokeSecurityGroupIngress` | **Target SG ARN only** | Roll back open ports |
 | 🪣 | `s3:PutBucketPublicAccessBlock` | **Target bucket ARN only** | Restore S3 protection |
+| 📧 | `sns:Publish` | **Target SNS topic ARN only** | Send incident alerts |
+| 📬 | `sqs:SendMessage` | **Target SQS DLQ ARN only** | Forward failed async events |
 
 ### ✨ Highlights
 
-- 🚫 **No wildcards on write actions** — every change permission is pinned to a single ARN
+- 🚫 **No wildcards on write actions** — every change, publish, and enqueue permission is pinned to a single ARN
 - 🔗 **No hardcoded ARNs** — resources are referenced directly in Terraform
 - 🗑️ **7-day log retention** — keeps logs useful and storage costs near zero
 - 🧩 **Role ARN injected into anti-loop check** — passed via `LAMBDA_ROLE_ARN` in `lambda.tf`, with no hardcoded role names in Python
@@ -581,6 +724,18 @@ resource "aws_iam_role_policy" "lambda_least_privilege" {
         Effect   = "Allow"
         Action   = ["s3:PutBucketPublicAccessBlock"]
         Resource = aws_s3_bucket.target_bucket.arn
+      },
+      {
+        Sid      = "AllowPublishSecurityAlerts"
+        Effect   = "Allow"
+        Action   = ["sns:Publish"]
+        Resource = aws_sns_topic.security_alerts.arn
+      },
+      {
+        Sid      = "AllowSendFailedEventsToDLQ"
+        Effect   = "Allow"
+        Action   = ["sqs:SendMessage"]
+        Resource = aws_sqs_queue.lambda_dlq.arn
       }
     ]
   })
@@ -599,8 +754,9 @@ No manual zipping or console uploads — Terraform packages and deploys the func
 | :-: | :--- | :--- |
 | 🗜️ | **Package** | `archive` provider zips `remediation.py` automatically |
 | 🔄 | **Redeploy on change** | `source_code_hash` triggers an update only when the code changes |
-| 🔗 | **Wire-up** | SG ID, bucket name & Lambda role ARN injected as environment variables straight from Terraform resources |
-| ⏱️ | **Runtime** | Python 3.12 · handler `remediation.lambda_handler` · 15s timeout |
+| 🔗 | **Wire-up** | SG ID, bucket name, role ARN & SNS topic ARN injected as environment variables |
+| 📬 | **Failure handling** | `dead_letter_config` forwards exhausted async invocations to `self-healing-lambda-dlq` |
+| ⏱️ | **Runtime** | Python 3.12 · handler `remediation.lambda_handler` · 15s timeout · **256 MB** memory |
 | 🧱 | **Safe ordering** | `depends_on` creates the log group and IAM policy **before** the function |
 
 <details>
@@ -621,12 +777,18 @@ resource "aws_lambda_function" "remediator" {
   source_code_hash = data.archive_file.lambda_zip.output_base64sha256
   runtime          = "python3.12"
   timeout          = 15
+  memory_size      = 256
+
+  dead_letter_config {
+    target_arn = aws_sqs_queue.lambda_dlq.arn
+  }
 
   environment {
     variables = {
       TARGET_SG_ID       = aws_security_group.target_sg.id
       TARGET_BUCKET_NAME = aws_s3_bucket.target_bucket.id
       LAMBDA_ROLE_ARN    = aws_iam_role.lambda_exec_role.arn
+      SNS_TOPIC_ARN      = aws_sns_topic.security_alerts.arn
     }
   }
 
@@ -644,10 +806,11 @@ resource "aws_lambda_function" "remediator" {
 ## 🛠️ Quick Start
 
 ```powershell
-aws configure                # region: eu-north-1
+aws configure                                    # region: eu-north-1
+'alert_email = "you@example.com"' | Set-Content terraform.tfvars   # gitignored
 terraform init
 terraform plan
-terraform apply
+terraform apply                                  # then confirm the SNS subscription email!
 terraform output
 ```
 
@@ -655,21 +818,20 @@ terraform output
 
 ## 💥 Live Attack Simulation
 
-Both protected resources were deliberately misconfigured from the CLI (as the `terraform-admin` IAM user) to verify the whole chain: **CloudTrail ➜ EventBridge ➜ Lambda ➜ auto-fix**.
+Protected resources were deliberately misconfigured from the CLI (as the `terraform-admin` IAM user) to verify the whole chain: **CloudTrail ➜ EventBridge ➜ Lambda ➜ auto-fix ➜ SNS email alert**.
 
-
-> Scenarios 1 & 2 were measured on 2026-12-21 (before the exact-ARN anti-loop and selective SG updates). CloudTrail `event_time` has one-second precision, so times are approximate.
+> Scenarios 1 & 2 were measured on 2026-12-21 (before the exact-ARN anti-loop, selective SG, and SNS updates). CloudTrail `event_time` has one-second precision, so times are approximate.
 >
-> Re-verified S3 on 2026-12-22 after switching to exact `sessionIssuer.arn` matching (~6 s fix, `551.65 ms` runtime + `464.99 ms` cold start, self-action skipped in `1.74 ms`). Scenario 3 (selective SG) was also recorded on 2026-12-22.
+> Re-verified S3 on 2026-12-22 after switching to exact `sessionIssuer.arn` matching (~6 s fix, `551.65 ms` runtime + `464.99 ms` cold start, self-action skipped in `1.74 ms`). Scenario 3 was recorded on 2026-12-22, and Scenario 4 (SNS email alert) on 2026-12-23.
 
 ### ⏱️ Results
 
-| Scenario | API call (`event_time`, UTC) | Remediation logged (UTC) | Time to fix | Lambda duration |
+| Scenario | API call (`event_time`, UTC) | Remediation logged / alert (UTC) | Time to fix | Lambda duration |
 | :--- | :---: | :---: | :---: | :---: |
 | 🪣 S3 Public Access Block disabled | 13:11:38 | 13:11:46.677 | **~9 s** | 583 ms (+589 ms cold start) |
 | 🔥 SSH (22) opened to `0.0.0.0/0` | 13:17:22 | 13:17:26.964 | **~5 s** | 749 ms (+600 ms cold start) |
 | 🛡️ Selective SG: `443` kept, `22` revoked | 12:49:06 (`443`) / 12:49:32 (`22`) | 12:49:09.744 / 12:49:34.739 | **~4 s** (`443` check) / **~3 s** (`22` fix) | 450 ms (+481 ms cold) / 540 ms (warm) |
-
+| 📧 SSH (22) revoked + SNS email alert | 11:42:01 | 11:42 *(email 12:42 CET)* | **< 25 s** *(email same minute)* | — *(SNS alert verified)* |
 
 ### ⚡ Lambda triggers
 
@@ -739,6 +901,24 @@ The final check leaves only TCP `443` intact while TCP `22` is automatically rem
 
 ![CloudWatch log of selective Security Group remediation](docs/demo-cloudwatch-selective.png)
 
+### 📧 Scenario 4: SSH remediation with real-time SNS email alert
+
+```powershell
+aws ec2 authorize-security-group-ingress --group-id sg-0464177fb261c8ccd --protocol tcp --port 22 --cidr 0.0.0.0/0
+
+Start-Sleep -Seconds 25
+
+aws ec2 describe-security-groups --group-ids sg-0464177fb261c8ccd --query "SecurityGroups[0].IpPermissions"
+```
+
+AWS confirms the rule was created (`"Return": true`), and after 25 seconds `describe-security-groups` returns `[]` — Default Deny is restored automatically.
+
+![SSH rollback trigger in PowerShell for SNS alert test](docs/demo-sns-trigger.png)
+
+**SNS Email Alert:** within the same minute (`12:42 CET` / `11:42 UTC`, triggered by `event_time: 2026-12-23T11:42:01Z`), `AWS Notifications` delivers the formatted JSON forensic report showing the actor, redacted IP, revoked TCP `22` rule, and remediation action.
+
+![SNS email alert containing the JSON remediation report](docs/demo-sns-email.png)
+
 ---
 
 ## 🔒 Security Practices
@@ -746,10 +926,10 @@ The final check leaves only TCP `443` intact while TCP `22` is automatically rem
 | | Practice | Why |
 | :-: | :--- | :--- |
 | 👤 | **No root usage** | Deployments via dedicated `terraform-admin` IAM identity |
-| 🗄️ | **State file hygiene** | `*.tfstate` excluded from Git |
-| 🔏 | **Log integrity** | CloudTrail SHA-256 digests detect tampering |
-| 🔑 | **Least privilege** | Lambda role limited to target resources only |
-| 🛡️ | **Confused-deputy protection** | `aws:SourceArn` on CloudTrail S3 policy & `source_arn` on Lambda permissions |
+| 🗄️ | **State & secret hygiene** | `*.tfstate`, `*.zip`, and `*.tfvars` excluded from Git; `alert_email` marked `sensitive = true` |
+| 🔏 | **Log integrity & queue encryption** | CloudTrail SHA-256 digests detect tampering; SQS DLQ encrypted with SSE-SQS |
+| 🔑 | **Least privilege** | Lambda role pinned to target SG, S3 bucket, SNS topic, and SQS DLQ ARNs only |
+| 🛡️ | **Confused-deputy protection** | `aws:SourceArn` on CloudTrail S3 & SNS policies + `source_arn` on Lambda permissions |
 | ♻️ | **Exact anti-loop guard** | Verifies `AssumedRole` + exact `sessionIssuer.arn` instead of substring matching |
 
 ---
@@ -768,11 +948,18 @@ The final check leaves only TCP `443` intact while TCP `22` is automatically rem
 - [x] 🔐 **Least-privilege IAM role** scoped to target SG & bucket ARNs (`iam.tf`) — *done*
 - [x] 💥 **Live attack simulation** + recovery timing in CloudWatch ([results](#-live-attack-simulation)) — *done*
 
+### 🚧 Phase 3 — Alerting, Resilience & Hardening
+
+- [x] 📧 **Real-time SNS email alerting** (`alerting.tf`, `variables.tf`, `remediation.py`) — *done*
+- [x] 📬 **SQS Dead-Letter Queue & CloudWatch error alarm** + `256 MB` Lambda memory — *done*
+- [ ] 🛡️ **Defense evasion protection** (`StopLogging` / `PutEventSelectors` on CloudTrail) + `ModifySecurityGroupRules`
+- [ ] 🧪 **`pytest` unit tests & GitHub Actions CI** (`terraform fmt`, `validate`, `ruff`, Trivy/Checkov)
+
 ---
 
 ## 🧰 Tech Stack
 
-`Terraform` · `AWS CloudTrail` · `Amazon EventBridge` · `AWS Lambda` · `Python 3.12` · `boto3` · `CloudWatch Logs` · `IAM` · `S3` · `VPC`
+`Terraform` · `AWS CloudTrail` · `Amazon EventBridge` · `AWS Lambda` · `Amazon SNS` · `Amazon SQS` · `CloudWatch Alarms` · `CloudWatch Logs` · `Python 3.12` · `boto3` · `IAM` · `S3` · `VPC`
 
 ---
 
