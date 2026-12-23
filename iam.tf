@@ -54,6 +54,18 @@ resource "aws_iam_role_policy" "lambda_least_privilege" {
         Effect   = "Allow"
         Action   = ["s3:PutBucketPublicAccessBlock"]
         Resource = aws_s3_bucket.target_bucket.arn
+      },
+      {
+        Sid      = "AllowPublishSecurityAlerts"
+        Effect   = "Allow"
+        Action   = ["sns:Publish"]
+        Resource = aws_sns_topic.security_alerts.arn
+      },
+      {
+        Sid      = "AllowSendFailedEventsToDLQ"
+        Effect   = "Allow"
+        Action   = ["sqs:SendMessage"]
+        Resource = aws_sqs_queue.lambda_dlq.arn
       }
     ]
   })

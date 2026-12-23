@@ -12,12 +12,18 @@ resource "aws_lambda_function" "remediator" {
   source_code_hash = data.archive_file.lambda_zip.output_base64sha256
   runtime          = "python3.12"
   timeout          = 15
+  memory_size      = 256
+
+  dead_letter_config {
+    target_arn = aws_sqs_queue.lambda_dlq.arn
+  }
 
   environment {
     variables = {
       TARGET_SG_ID       = aws_security_group.target_sg.id
       TARGET_BUCKET_NAME = aws_s3_bucket.target_bucket.id
       LAMBDA_ROLE_ARN    = aws_iam_role.lambda_exec_role.arn
+      SNS_TOPIC_ARN      = aws_sns_topic.security_alerts.arn
     }
   }
 
