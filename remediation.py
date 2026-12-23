@@ -4,10 +4,12 @@ import boto3
 
 ec2_client = boto3.client("ec2")
 s3_client = boto3.client("s3")
+sns_client = boto3.client("sns")
 
 TARGET_SG_ID = os.environ["TARGET_SG_ID"]
 TARGET_BUCKET_NAME = os.environ["TARGET_BUCKET_NAME"]
 LAMBDA_ROLE_ARN = os.environ["LAMBDA_ROLE_ARN"]
+SNS_TOPIC_ARN = os.environ["SNS_TOPIC_ARN"]
 RISKY_PORTS = {22, 3389}
 
 
@@ -17,6 +19,14 @@ def is_self_action(user_identity):
 
     session_issuer = (user_identity.get("sessionContext") or {}).get("sessionIssuer") or {}
     return session_issuer.get("arn") == LAMBDA_ROLE_ARN
+
+
+def send_alert(subject, incident):
+    sns_client.publish(
+        TopicArn=SNS_TOPIC_ARN,
+        Subject=subject[:100],
+        Message=json.dumps(incident, indent=2, default=str)
+    )
 
 
 def lambda_handler(event, context):
@@ -118,7 +128,7 @@ def remediate_security_group(detail, actor_arn, source_ip, event_time):
         IpPermissions=risky_permissions
     )
 
-    print(json.dumps({
+    incident = {
         "alert": "SECURITY_INCIDENT_REMEDIATED",
         "resource_type": "EC2_SECURITY_GROUP",
         "resource_id": group_id,
@@ -128,7 +138,9 @@ def remediate_security_group(detail, actor_arn, source_ip, event_time):
         "event_time": event_time,
         "revoked_rules": risky_permissions,
         "action_taken": "Revoked public (0.0.0.0/0 or ::/0) high-risk inbound rules (SSH/RDP/all-traffic)"
-    }, default=str))
+    }
+    print(json.dumps(incident, default=str))
+    send_alert(f"[AWS Self-Healing] SG remediated: {group_id}", incident)
 
 
 def remediate_s3_public_access(detail, event_name, actor_arn, source_ip, event_time):
@@ -146,7 +158,7 @@ def remediate_s3_public_access(detail, event_name, actor_arn, source_ip, event_t
         }
     )
 
-    print(json.dumps({
+    incident = {
         "alert": "SECURITY_INCIDENT_REMEDIATED",
         "resource_type": "S3_BUCKET",
         "resource_id": bucket_name,
@@ -155,4 +167,6 @@ def remediate_s3_public_access(detail, event_name, actor_arn, source_ip, event_t
         "source_ip": source_ip,
         "event_time": event_time,
         "action_taken": "Restored all 4 S3 Public Access Block protections to True"
-    }))
+    }
+    print(json.dumps(incident))
+    send_alert(f"[AWS Self-Healing] S3 remediated: {bucket_name}", incident)
