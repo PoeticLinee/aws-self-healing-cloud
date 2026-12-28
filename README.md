@@ -296,8 +296,6 @@ resource "aws_lambda_permission" "allow_eventbridge_s3" {
   source_arn    = aws_cloudwatch_event_rule.s3_pab_rule.arn
 }
 
-# --- 3. Security Group Rule Modification Detection ---
-
 resource "aws_cloudwatch_event_rule" "sg_modify_rule" {
   name        = "detect-sg-rules-modify"
   description = "Triggers remediation Lambda when existing inbound rules on the target Security Group are modified"
@@ -331,8 +329,6 @@ resource "aws_lambda_permission" "allow_eventbridge_sg_modify" {
   source_arn    = aws_cloudwatch_event_rule.sg_modify_rule.arn
 }
 
-# --- 4. CloudTrail Defense Evasion Detection (MITRE T1562.008) ---
-
 resource "aws_cloudwatch_event_rule" "cloudtrail_tampering_rule" {
   name        = "detect-cloudtrail-tampering"
   description = "Detects attempts to stop, delete, modify, or blind the CloudTrail audit trail"
@@ -360,8 +356,6 @@ resource "aws_lambda_permission" "allow_eventbridge_cloudtrail" {
   principal     = "events.amazonaws.com"
   source_arn    = aws_cloudwatch_event_rule.cloudtrail_tampering_rule.arn
 }
-
-# --- 5. Scheduled CloudTrail Health Watchdog (Defense-in-Depth) ---
 
 resource "aws_cloudwatch_event_rule" "cloudtrail_watchdog_rule" {
   name                = "check-cloudtrail-status"
@@ -680,7 +674,6 @@ def remediate_cloudtrail_tampering(detail, event_name, actor_arn, source_ip, eve
     print(json.dumps(incident, default=str))
     send_alert(f"[AWS Self-Healing] CRITICAL: CloudTrail {event_name} ({TARGET_TRAIL_NAME})", incident)
 
-
 def check_cloudtrail_health(event_time):
     status = cloudtrail_client.get_trail_status(Name=TARGET_TRAIL_NAME)
     if status.get("IsLogging"):
@@ -698,7 +691,7 @@ def check_cloudtrail_health(event_time):
         "action_taken": "Detected stopped CloudTrail via scheduled watchdog and restarted logging via StartLogging"
     }
     print(json.dumps(incident))
-    send_alert(f"[AWS Self-Healing] CRITICAL: CloudTrail restarted ({TARGET_TRAIL_NAME})", incident)
+    send_alert(f"[AWS Self-Healing] CRITICAL: CloudTrail restarted ({TARGET_TRAIL_NAME})", incident)    
 ```
 
 </details>

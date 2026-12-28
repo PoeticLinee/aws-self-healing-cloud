@@ -42,7 +42,6 @@ def lambda_handler(event, context):
         return {"statusCode": 200, "body": "Checked CloudTrail health"}
 
     detail = event.get("detail") or {}
-    detail = event.get("detail") or {}
     event_name = detail.get("eventName", "UnknownEvent")
     user_identity = detail.get("userIdentity") or {}
     actor_arn = user_identity.get("arn", "UnknownActor")
