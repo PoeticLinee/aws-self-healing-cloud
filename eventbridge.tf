@@ -120,3 +120,23 @@ resource "aws_lambda_permission" "allow_eventbridge_cloudtrail" {
   principal     = "events.amazonaws.com"
   source_arn    = aws_cloudwatch_event_rule.cloudtrail_tampering_rule.arn
 }
+
+resource "aws_cloudwatch_event_rule" "cloudtrail_watchdog_rule" {
+  name                = "check-cloudtrail-status"
+  description         = "Periodically verifies that the CloudTrail audit trail is actively logging"
+  schedule_expression = "rate(5 minutes)"
+}
+
+resource "aws_cloudwatch_event_target" "cloudtrail_watchdog_target" {
+  rule      = aws_cloudwatch_event_rule.cloudtrail_watchdog_rule.name
+  target_id = "InvokeRemediationLambdaWatchdog"
+  arn       = aws_lambda_function.remediator.arn
+}
+
+resource "aws_lambda_permission" "allow_eventbridge_watchdog" {
+  statement_id  = "AllowExecutionFromEventBridgeWatchdog"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.remediator.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.cloudtrail_watchdog_rule.arn
+}

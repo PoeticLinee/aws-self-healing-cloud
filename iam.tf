@@ -68,9 +68,12 @@ resource "aws_iam_role_policy" "lambda_least_privilege" {
         Resource = aws_sqs_queue.lambda_dlq.arn
       },
       {
-        Sid      = "AllowRestartAuditTrail"
-        Effect   = "Allow"
-        Action   = ["cloudtrail:StartLogging"]
+        Sid    = "AllowRestartAuditTrail"
+        Effect = "Allow"
+        Action = [
+          "cloudtrail:StartLogging",
+          "cloudtrail:GetTrailStatus"
+        ]
         Resource = aws_cloudtrail.main_trail.arn
       }
     ]

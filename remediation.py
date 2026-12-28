@@ -5,12 +5,19 @@ import boto3
 ec2_client = boto3.client("ec2")
 s3_client = boto3.client("s3")
 sns_client = boto3.client("sns")
+cloudtrail_client = boto3.client("cloudtrail")
 
 TARGET_SG_ID = os.environ["TARGET_SG_ID"]
 TARGET_BUCKET_NAME = os.environ["TARGET_BUCKET_NAME"]
 LAMBDA_ROLE_ARN = os.environ["LAMBDA_ROLE_ARN"]
 SNS_TOPIC_ARN = os.environ["SNS_TOPIC_ARN"]
+TARGET_TRAIL_NAME = os.environ["TARGET_TRAIL_NAME"]
+TARGET_TRAIL_ARN = os.environ["TARGET_TRAIL_ARN"]
+
 RISKY_PORTS = {22, 3389}
+SG_EVENTS = ("AuthorizeSecurityGroupIngress", "ModifySecurityGroupRules")
+S3_EVENTS = ("PutBucketPublicAccessBlock", "DeleteBucketPublicAccessBlock")
+CLOUDTRAIL_EVENTS = ("StopLogging", "DeleteTrail", "UpdateTrail", "PutEventSelectors")
 
 
 def is_self_action(user_identity):
@@ -30,6 +37,11 @@ def send_alert(subject, incident):
 
 
 def lambda_handler(event, context):
+    if event.get("source") == "aws.events" and event.get("detail-type") == "Scheduled Event":
+        check_cloudtrail_health(event.get("time", "UnknownTime"))
+        return {"statusCode": 200, "body": "Checked CloudTrail health"}
+
+    detail = event.get("detail") or {}
     detail = event.get("detail") or {}
     event_name = detail.get("eventName", "UnknownEvent")
     user_identity = detail.get("userIdentity") or {}
@@ -41,10 +53,12 @@ def lambda_handler(event, context):
         print(f"Skipping self-action for event '{event_name}' triggered by '{actor_arn}'")
         return {"statusCode": 200, "body": "Ignored self-triggered event"}
 
-    if event_name == "AuthorizeSecurityGroupIngress":
-        remediate_security_group(detail, actor_arn, source_ip, event_time)
-    elif event_name in ("PutBucketPublicAccessBlock", "DeleteBucketPublicAccessBlock"):
+    if event_name in SG_EVENTS:
+        remediate_security_group(detail, event_name, actor_arn, source_ip, event_time)
+    elif event_name in S3_EVENTS:
         remediate_s3_public_access(detail, event_name, actor_arn, source_ip, event_time)
+    elif event_name in CLOUDTRAIL_EVENTS:
+        remediate_cloudtrail_tampering(detail, event_name, actor_arn, source_ip, event_time)
     else:
         print(f"Unhandled event received: {event_name}")
 
@@ -103,8 +117,15 @@ def find_risky_permissions(ip_permissions):
     return risky
 
 
-def remediate_security_group(detail, actor_arn, source_ip, event_time):
-    group_id = (detail.get("requestParameters") or {}).get("groupId")
+def extract_sg_group_id(detail, event_name):
+    params = detail.get("requestParameters") or {}
+    if event_name == "ModifySecurityGroupRules":
+        return (params.get("ModifySecurityGroupRulesRequest") or {}).get("GroupId")
+    return params.get("groupId")
+
+
+def remediate_security_group(detail, event_name, actor_arn, source_ip, event_time):
+    group_id = extract_sg_group_id(detail, event_name)
     if group_id != TARGET_SG_ID:
         return
 
@@ -117,6 +138,7 @@ def remediate_security_group(detail, actor_arn, source_ip, event_time):
             "status": "NO_RISKY_RULES_FOUND",
             "resource_type": "EC2_SECURITY_GROUP",
             "resource_id": group_id,
+            "trigger_event": event_name,
             "actor_arn": actor_arn,
             "source_ip": source_ip,
             "event_time": event_time
@@ -132,7 +154,7 @@ def remediate_security_group(detail, actor_arn, source_ip, event_time):
         "alert": "SECURITY_INCIDENT_REMEDIATED",
         "resource_type": "EC2_SECURITY_GROUP",
         "resource_id": group_id,
-        "trigger_event": "AuthorizeSecurityGroupIngress",
+        "trigger_event": event_name,
         "actor_arn": actor_arn,
         "source_ip": source_ip,
         "event_time": event_time,
@@ -170,3 +192,64 @@ def remediate_s3_public_access(detail, event_name, actor_arn, source_ip, event_t
     }
     print(json.dumps(incident))
     send_alert(f"[AWS Self-Healing] S3 remediated: {bucket_name}", incident)
+
+
+def remediate_cloudtrail_tampering(detail, event_name, actor_arn, source_ip, event_time):
+    params = detail.get("requestParameters") or {}
+    trail_ref = params.get("trailName") if event_name == "PutEventSelectors" else params.get("name")
+
+    if trail_ref not in (TARGET_TRAIL_NAME, TARGET_TRAIL_ARN):
+        return
+
+    if event_name == "StopLogging":
+        cloudtrail_client.start_logging(Name=TARGET_TRAIL_NAME)
+        incident = {
+            "alert": "SECURITY_INCIDENT_REMEDIATED",
+            "severity": "CRITICAL",
+            "mitre_attack": "T1562.008",
+            "resource_type": "CLOUDTRAIL",
+            "resource_id": TARGET_TRAIL_NAME,
+            "trigger_event": event_name,
+            "actor_arn": actor_arn,
+            "source_ip": source_ip,
+            "event_time": event_time,
+            "action_taken": "Restarted CloudTrail logging via StartLogging"
+        }
+        print(json.dumps(incident))
+        send_alert(f"[AWS Self-Healing] CRITICAL: CloudTrail restarted ({TARGET_TRAIL_NAME})", incident)
+        return
+
+    incident = {
+        "alert": "CRITICAL_CLOUDTRAIL_TAMPERING",
+        "severity": "CRITICAL",
+        "mitre_attack": "T1562.008",
+        "resource_type": "CLOUDTRAIL",
+        "resource_id": TARGET_TRAIL_NAME,
+        "trigger_event": event_name,
+        "actor_arn": actor_arn,
+        "source_ip": source_ip,
+        "event_time": event_time,
+        "request_parameters": params,
+        "action_taken": "Alert-only (manual triage & Terraform drift recovery recommended)"
+    }
+    print(json.dumps(incident, default=str))
+    send_alert(f"[AWS Self-Healing] CRITICAL: CloudTrail {event_name} ({TARGET_TRAIL_NAME})", incident)
+
+def check_cloudtrail_health(event_time):
+    status = cloudtrail_client.get_trail_status(Name=TARGET_TRAIL_NAME)
+    if status.get("IsLogging"):
+        return
+
+    cloudtrail_client.start_logging(Name=TARGET_TRAIL_NAME)
+    incident = {
+        "alert": "SECURITY_INCIDENT_REMEDIATED",
+        "severity": "CRITICAL",
+        "mitre_attack": "T1562.008",
+        "resource_type": "CLOUDTRAIL",
+        "resource_id": TARGET_TRAIL_NAME,
+        "trigger_event": "ScheduledWatchdog_IsLoggingFalse",
+        "detected_at": event_time,
+        "action_taken": "Detected stopped CloudTrail via scheduled watchdog and restarted logging via StartLogging"
+    }
+    print(json.dumps(incident))
+    send_alert(f"[AWS Self-Healing] CRITICAL: CloudTrail restarted ({TARGET_TRAIL_NAME})", incident)    
