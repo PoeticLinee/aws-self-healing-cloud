@@ -66,6 +66,12 @@ resource "aws_iam_role_policy" "lambda_least_privilege" {
         Effect   = "Allow"
         Action   = ["sqs:SendMessage"]
         Resource = aws_sqs_queue.lambda_dlq.arn
+      },
+      {
+        Sid      = "AllowRestartAuditTrail"
+        Effect   = "Allow"
+        Action   = ["cloudtrail:StartLogging"]
+        Resource = aws_cloudtrail.main_trail.arn
       }
     ]
   })

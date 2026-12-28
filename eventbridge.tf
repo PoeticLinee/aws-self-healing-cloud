@@ -59,3 +59,64 @@ resource "aws_lambda_permission" "allow_eventbridge_s3" {
   principal     = "events.amazonaws.com"
   source_arn    = aws_cloudwatch_event_rule.s3_pab_rule.arn
 }
+
+resource "aws_cloudwatch_event_rule" "sg_modify_rule" {
+  name        = "detect-sg-rules-modify"
+  description = "Triggers remediation Lambda when existing inbound rules on the target Security Group are modified"
+
+  event_pattern = jsonencode({
+    source      = ["aws.ec2"]
+    detail-type = ["AWS API Call via CloudTrail"]
+    detail = {
+      eventSource = ["ec2.amazonaws.com"]
+      eventName   = ["ModifySecurityGroupRules"]
+      requestParameters = {
+        ModifySecurityGroupRulesRequest = {
+          GroupId = [aws_security_group.target_sg.id]
+        }
+      }
+    }
+  })
+}
+
+resource "aws_cloudwatch_event_target" "sg_modify_target" {
+  rule      = aws_cloudwatch_event_rule.sg_modify_rule.name
+  target_id = "InvokeRemediationLambdaSGModify"
+  arn       = aws_lambda_function.remediator.arn
+}
+
+resource "aws_lambda_permission" "allow_eventbridge_sg_modify" {
+  statement_id  = "AllowExecutionFromEventBridgeSGModify"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.remediator.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.sg_modify_rule.arn
+}
+
+resource "aws_cloudwatch_event_rule" "cloudtrail_tampering_rule" {
+  name        = "detect-cloudtrail-tampering"
+  description = "Detects attempts to stop, delete, modify, or blind the CloudTrail audit trail"
+
+  event_pattern = jsonencode({
+    source      = ["aws.cloudtrail"]
+    detail-type = ["AWS API Call via CloudTrail"]
+    detail = {
+      eventSource = ["cloudtrail.amazonaws.com"]
+      eventName   = ["StopLogging", "DeleteTrail", "UpdateTrail", "PutEventSelectors"]
+    }
+  })
+}
+
+resource "aws_cloudwatch_event_target" "cloudtrail_tampering_target" {
+  rule      = aws_cloudwatch_event_rule.cloudtrail_tampering_rule.name
+  target_id = "InvokeRemediationLambdaCloudTrail"
+  arn       = aws_lambda_function.remediator.arn
+}
+
+resource "aws_lambda_permission" "allow_eventbridge_cloudtrail" {
+  statement_id  = "AllowExecutionFromEventBridgeCloudTrail"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.remediator.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.cloudtrail_tampering_rule.arn
+}

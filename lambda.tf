@@ -24,6 +24,8 @@ resource "aws_lambda_function" "remediator" {
       TARGET_BUCKET_NAME = aws_s3_bucket.target_bucket.id
       LAMBDA_ROLE_ARN    = aws_iam_role.lambda_exec_role.arn
       SNS_TOPIC_ARN      = aws_sns_topic.security_alerts.arn
+      TARGET_TRAIL_NAME  = aws_cloudtrail.main_trail.name
+      TARGET_TRAIL_ARN   = aws_cloudtrail.main_trail.arn
     }
   }
 
