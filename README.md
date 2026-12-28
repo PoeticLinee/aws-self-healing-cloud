@@ -12,7 +12,7 @@
 ![IaC](https://img.shields.io/badge/100%25-Infrastructure_as_Code-7B42BC?style=flat-square)
 
 > ⚡ **Event-driven cloud security remediation lab.**
-> Someone opens SSH to the world or turns off S3 protection? The infrastructure **fixes itself** — in seconds — and **emails you** the forensic report.
+> Someone opens SSH to the world, modifies an existing firewall rule, turns off S3 protection, or stops CloudTrail logging? The infrastructure **fixes itself** — in seconds — and **emails you** the forensic report.
 
 ---
 
@@ -20,7 +20,8 @@
 
 | 😱 Problem | 💡 Solution |
 | :--- | :--- |
-| Human errors & stolen credentials create misconfigurations (`0.0.0.0/0`, public S3) | 🔍 Watch every control-plane API call in real time |
+| Human errors & stolen credentials create misconfigurations (`0.0.0.0/0`, rule edits, public S3) | 🔍 Watch every control-plane API call in real time |
+| Attackers blind logging before moving laterally (**MITRE ATT&CK `T1562.008`**) | 🛡️ Dual-layer CloudTrail defense: event-driven recovery + `rate(5m)` watchdog |
 | Manual alert triage = dangerous delay | 🤖 Auto-rollback with serverless Python + instant SNS email alert |
 | Silent automation failures drop events | 📬 SQS Dead-Letter Queue (14-day retention) + CloudWatch error alarm |
 | Hard-to-audit "click-ops" | 📜 Everything defined as Terraform code |
@@ -31,9 +32,13 @@
 
 ![AWS Self-Healing Cloud Architecture](docs/architecture.png)
 
-**Happy path:**
+**Happy path (event-driven):**
 
-`⚠️ Misconfiguration` ➜ `📡 CloudTrail` ➜ `🔀 EventBridge` ➜ `⚡ Lambda` ➜ `🔧 Auto-fix` ➜ `📝 CloudWatch Logs` + `📧 SNS Email Alert`
+`⚠️ Misconfiguration / Tampering` ➜ `📡 CloudTrail` ➜ `🔀 EventBridge` ➜ `⚡ Lambda` ➜ `🔧 Auto-fix` ➜ `📝 CloudWatch Logs` + `📧 SNS Email Alert`
+
+**Defense-in-Depth watchdog (CloudTrail `T1562.008`):**
+
+`⏱️ EventBridge Schedule (rate 5m)` ➜ `⚡ Lambda` ➜ `🔎 GetTrailStatus` ➜ *(if stopped)* `▶️ StartLogging` + `📧 CRITICAL SNS Alert`
 
 **Failure path:**
 
@@ -52,10 +57,10 @@ aws-self-healing-cloud/
 ├── 🚨 alerting.tf         # SNS topic & email subscription, SQS DLQ, CloudWatch error alarm
 ├── 🔐 iam.tf              # Lambda execution role + least-privilege policy + log group
 ├── ⚡ lambda.tf           # Lambda packaging, DLQ config, env vars & deployment (256 MB)
-├── 🔀 eventbridge.tf      # Detection rules, Lambda targets + invoke permissions
-├── 🐍 remediation.py      # Lambda auto-remediation & SNS alerting engine
+├── 🔀 eventbridge.tf      # 4 event rules + 1 scheduled watchdog, targets & invoke permissions
+├── 🐍 remediation.py      # Lambda auto-remediation, CloudTrail defense & SNS alerting engine
 ├── 📤 outputs.tf          # Exported resource identifiers
-├── 🖼️ docs/               # Architecture diagram + demo screenshots
+├── 🖼️ docs/               # Architecture diagram + demo & alert screenshots
 ├── 🚫 .gitignore          # Keeps state files, build artifacts (*.zip), and *.tfvars out of Git
 └── 📘 README.md
 ```
@@ -207,19 +212,23 @@ resource "aws_cloudtrail" "main_trail" {
 
 ## 🔀 Event Detection (`eventbridge.tf`)
 
-EventBridge connects the audit layer to the remediation engine. It matches CloudTrail API calls on the protected resources and invokes the Lambda, with no polling.
+EventBridge connects the audit layer to the remediation engine with **5 rules**: 4 real-time CloudTrail API rules plus 1 scheduled watchdog checking trail health independently.
 
-| | Rule | Source | Events | Filter |
+| | Rule | Source | Events / Schedule | Filter |
 | :-: | :--- | :--- | :--- | :--- |
-| 🔥 | `detect-sg-ingress-change` | `aws.ec2` | `AuthorizeSecurityGroupIngress` | Target SG ID only |
+| 🔥 | `detect-sg-ingress-change` | `aws.ec2` | `AuthorizeSecurityGroupIngress` | Flat `groupId` (target SG only) |
+| ✏️ | `detect-sg-rules-modify` | `aws.ec2` | `ModifySecurityGroupRules` | Nested `ModifySecurityGroupRulesRequest.GroupId` (target SG only) |
 | 🪣 | `detect-s3-public-access-change` | `aws.s3` | `PutBucketPublicAccessBlock`, `DeleteBucketPublicAccessBlock` | Target bucket name only |
+| 🚨 | `detect-cloudtrail-tampering` | `aws.cloudtrail` | `StopLogging`, `DeleteTrail`, `UpdateTrail`, `PutEventSelectors` | Trail name/ARN verified in Lambda (`name` vs `trailName`) |
+| ⏱️ | `check-cloudtrail-status` | Schedule | `rate(5 minutes)` | Calls `GetTrailStatus` directly (Defense-in-Depth) |
 
 ### ✨ Highlights
 
-- 🎯 **Filtered at the source** — changes to other Security Groups and buckets never invoke the Lambda
+- 🎯 **Filtered for CloudTrail quirks** — `ModifySecurityGroupRules` uses a separate rule because CloudTrail nests its ID under PascalCase `ModifySecurityGroupRulesRequest.GroupId` rather than flat `groupId`
+- 🛡️ **Dual-layer `T1562.008` protection** — `detect-cloudtrail-tampering` reacts immediately to tampering events, while the `rate(5 minutes)` watchdog catches stopped trails even if an event is delayed or dropped
 - 🔗 **No hardcoded IDs** — SG ID and bucket name come straight from Terraform resources
-- 🔑 **Scoped invoke permissions** — each `aws_lambda_permission` allows only its own rule ARN
-- 🧱 **One Lambda, two triggers** — the function routes each event by `eventName`
+- 🔑 **Scoped invoke permissions** — each of the 5 `aws_lambda_permission` resources allows only its own rule ARN
+- 🧱 **One Lambda, five triggers** — the handler routes scheduled events and CloudTrail `eventName` values cleanly
 
 <details>
 <summary><b>👨‍💻 Show full source code (<code>eventbridge.tf</code>)</b></summary>
@@ -286,6 +295,93 @@ resource "aws_lambda_permission" "allow_eventbridge_s3" {
   principal     = "events.amazonaws.com"
   source_arn    = aws_cloudwatch_event_rule.s3_pab_rule.arn
 }
+
+# --- 3. Security Group Rule Modification Detection ---
+
+resource "aws_cloudwatch_event_rule" "sg_modify_rule" {
+  name        = "detect-sg-rules-modify"
+  description = "Triggers remediation Lambda when existing inbound rules on the target Security Group are modified"
+
+  event_pattern = jsonencode({
+    source      = ["aws.ec2"]
+    detail-type = ["AWS API Call via CloudTrail"]
+    detail = {
+      eventSource = ["ec2.amazonaws.com"]
+      eventName   = ["ModifySecurityGroupRules"]
+      requestParameters = {
+        ModifySecurityGroupRulesRequest = {
+          GroupId = [aws_security_group.target_sg.id]
+        }
+      }
+    }
+  })
+}
+
+resource "aws_cloudwatch_event_target" "sg_modify_target" {
+  rule      = aws_cloudwatch_event_rule.sg_modify_rule.name
+  target_id = "InvokeRemediationLambdaSGModify"
+  arn       = aws_lambda_function.remediator.arn
+}
+
+resource "aws_lambda_permission" "allow_eventbridge_sg_modify" {
+  statement_id  = "AllowExecutionFromEventBridgeSGModify"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.remediator.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.sg_modify_rule.arn
+}
+
+# --- 4. CloudTrail Defense Evasion Detection (MITRE T1562.008) ---
+
+resource "aws_cloudwatch_event_rule" "cloudtrail_tampering_rule" {
+  name        = "detect-cloudtrail-tampering"
+  description = "Detects attempts to stop, delete, modify, or blind the CloudTrail audit trail"
+
+  event_pattern = jsonencode({
+    source      = ["aws.cloudtrail"]
+    detail-type = ["AWS API Call via CloudTrail"]
+    detail = {
+      eventSource = ["cloudtrail.amazonaws.com"]
+      eventName   = ["StopLogging", "DeleteTrail", "UpdateTrail", "PutEventSelectors"]
+    }
+  })
+}
+
+resource "aws_cloudwatch_event_target" "cloudtrail_tampering_target" {
+  rule      = aws_cloudwatch_event_rule.cloudtrail_tampering_rule.name
+  target_id = "InvokeRemediationLambdaCloudTrail"
+  arn       = aws_lambda_function.remediator.arn
+}
+
+resource "aws_lambda_permission" "allow_eventbridge_cloudtrail" {
+  statement_id  = "AllowExecutionFromEventBridgeCloudTrail"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.remediator.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.cloudtrail_tampering_rule.arn
+}
+
+# --- 5. Scheduled CloudTrail Health Watchdog (Defense-in-Depth) ---
+
+resource "aws_cloudwatch_event_rule" "cloudtrail_watchdog_rule" {
+  name                = "check-cloudtrail-status"
+  description         = "Periodically verifies that the CloudTrail audit trail is actively logging"
+  schedule_expression = "rate(5 minutes)"
+}
+
+resource "aws_cloudwatch_event_target" "cloudtrail_watchdog_target" {
+  rule      = aws_cloudwatch_event_rule.cloudtrail_watchdog_rule.name
+  target_id = "InvokeRemediationLambdaWatchdog"
+  arn       = aws_lambda_function.remediator.arn
+}
+
+resource "aws_lambda_permission" "allow_eventbridge_watchdog" {
+  statement_id  = "AllowExecutionFromEventBridgeWatchdog"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.remediator.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.cloudtrail_watchdog_rule.arn
+}
 ```
 
 </details>
@@ -294,22 +390,26 @@ resource "aws_lambda_permission" "allow_eventbridge_s3" {
 
 ## 🤖 Remediation Engine (`remediation.py`)
 
-Python 3.12 + `boto3`. Receives CloudTrail events from EventBridge, rolls back unauthorized changes, logs structured JSON, and sends an SNS email alert.
+Python 3.12 + `boto3`. Receives CloudTrail and scheduled watchdog events from EventBridge, rolls back unauthorized changes, logs structured JSON, and sends SNS email alerts.
 
 ### 🎬 What it reacts to
 
 | 🚨 Event | 🎯 Target | 🛠️ Automatic Action |
 | :--- | :--- | :--- |
-| `AuthorizeSecurityGroupIngress` | 🔥 Security Group | Revokes **only public** (`0.0.0.0/0`, `::/0`) rules covering ports `22`, `3389`, or all traffic (`-1`) + sends SNS alert |
-| `PutBucketPublicAccessBlock` | 🪣 S3 Bucket | Restores all 4 protections to `True` + sends SNS alert |
-| `DeleteBucketPublicAccessBlock` | 🪣 S3 Bucket | Restores all 4 protections to `True` + sends SNS alert |
+| `AuthorizeSecurityGroupIngress` | 🔥 Security Group | Revokes **only public** (`0.0.0.0/0`, `::/0`) rules covering ports `22`, `3389`, or all traffic (`-1`) + SNS alert |
+| `ModifySecurityGroupRules` | 🔥 Security Group | Same selective check via nested `ModifySecurityGroupRulesRequest.GroupId` + SNS alert |
+| `PutBucketPublicAccessBlock` | 🪣 S3 Bucket | Restores all 4 protections to `True` + SNS alert |
+| `DeleteBucketPublicAccessBlock` | 🪣 S3 Bucket | Restores all 4 protections to `True` + SNS alert |
+| `StopLogging` (`T1562.008`) | 🕵️ CloudTrail | Calls `cloudtrail:StartLogging` immediately + **CRITICAL** SNS alert |
+| `DeleteTrail`, `UpdateTrail`, `PutEventSelectors` (`T1562.008`) | 🕵️ CloudTrail | Alert-only (`CRITICAL_CLOUDTRAIL_TAMPERING`) + **CRITICAL** SNS alert for triage & Terraform recovery |
+| `Scheduled Event` (`rate 5m`) | 🕵️ CloudTrail | Checks `GetTrailStatus`; if `IsLogging` is `False`, runs `StartLogging` + **CRITICAL** SNS alert |
 
 ### 🧠 Smart by design
 
 - ♻️ **Exact anti-loop protection** — verifies `type == "AssumedRole"` and matches `sessionContext.sessionIssuer.arn` against `LAMBDA_ROLE_ARN` (prevents substring and session-name spoofing)
-- 🎯 **Scoped to targets only** — acts exclusively on the configured Security Group and bucket
+- 🎯 **Scoped to targets only** — handles both flat `groupId` and nested `ModifySecurityGroupRulesRequest.GroupId`, plus `name` vs `trailName` (matching both short trail name and full ARN)
 - 🔁 **Selective & idempotent** — non-risky SG rules (e.g. `443` or internal CIDRs) stay untouched; re-applying the S3 block leaves a compliant bucket unchanged
-- 📧 **Alert only on real remediations** — `Skipping self-action` and `NO_RISKY_RULES_FOUND` never spam your inbox; SNS subjects are clipped to the 100-char limit
+- 📧 **Alert only on real incidents** — `Skipping self-action`, `NO_RISKY_RULES_FOUND`, and healthy watchdog checks produce zero inbox spam; SNS subjects are clipped to the 100-char limit
 - 📝 **Log-before-alert & fail-loud** — structured JSON is written to CloudWatch before calling `sns:Publish`; SNS errors are intentionally not swallowed so failed deliveries trigger the alarm and route to SQS DLQ
 
 ### ⚙️ Configuration
@@ -320,27 +420,23 @@ Python 3.12 + `boto3`. Receives CloudTrail events from EventBridge, rolls back u
 | `TARGET_BUCKET_NAME` | 🪣 S3 bucket to protect |
 | `LAMBDA_ROLE_ARN` | 🔐 Exact IAM role ARN used by the anti-loop check |
 | `SNS_TOPIC_ARN` | 📧 SNS topic receiving remediation incident alerts |
+| `TARGET_TRAIL_NAME` | 🕵️ CloudTrail trail name monitored and restarted on `StopLogging` |
+| `TARGET_TRAIL_ARN` | 🕵️ Full CloudTrail ARN matched against `requestParameters` |
 
-### 🧾 Example incident log
+### 🧾 Example incident log (`T1562.008`)
 
 ```json
 {
   "alert": "SECURITY_INCIDENT_REMEDIATED",
-  "resource_type": "EC2_SECURITY_GROUP",
-  "resource_id": "sg-0abc123...",
-  "trigger_event": "AuthorizeSecurityGroupIngress",
+  "severity": "CRITICAL",
+  "mitre_attack": "T1562.008",
+  "resource_type": "CLOUDTRAIL",
+  "resource_id": "self-healing-audit-trail",
+  "trigger_event": "StopLogging",
   "actor_arn": "arn:aws:iam::123456789012:user/someone",
   "source_ip": "203.0.113.10",
-  "event_time": "2026-12-23T11:42:01Z",
-  "revoked_rules": [
-    {
-      "IpProtocol": "tcp",
-      "FromPort": 22,
-      "ToPort": 22,
-      "IpRanges": [{ "CidrIp": "0.0.0.0/0" }]
-    }
-  ],
-  "action_taken": "Revoked public (0.0.0.0/0 or ::/0) high-risk inbound rules (SSH/RDP/all-traffic)"
+  "event_time": "2026-12-28T12:00:51Z",
+  "action_taken": "Restarted CloudTrail logging via StartLogging"
 }
 ```
 
@@ -355,12 +451,19 @@ import boto3
 ec2_client = boto3.client("ec2")
 s3_client = boto3.client("s3")
 sns_client = boto3.client("sns")
+cloudtrail_client = boto3.client("cloudtrail")
 
 TARGET_SG_ID = os.environ["TARGET_SG_ID"]
 TARGET_BUCKET_NAME = os.environ["TARGET_BUCKET_NAME"]
 LAMBDA_ROLE_ARN = os.environ["LAMBDA_ROLE_ARN"]
 SNS_TOPIC_ARN = os.environ["SNS_TOPIC_ARN"]
+TARGET_TRAIL_NAME = os.environ["TARGET_TRAIL_NAME"]
+TARGET_TRAIL_ARN = os.environ["TARGET_TRAIL_ARN"]
+
 RISKY_PORTS = {22, 3389}
+SG_EVENTS = ("AuthorizeSecurityGroupIngress", "ModifySecurityGroupRules")
+S3_EVENTS = ("PutBucketPublicAccessBlock", "DeleteBucketPublicAccessBlock")
+CLOUDTRAIL_EVENTS = ("StopLogging", "DeleteTrail", "UpdateTrail", "PutEventSelectors")
 
 
 def is_self_action(user_identity):
@@ -380,6 +483,10 @@ def send_alert(subject, incident):
 
 
 def lambda_handler(event, context):
+    if event.get("source") == "aws.events" and event.get("detail-type") == "Scheduled Event":
+        check_cloudtrail_health(event.get("time", "UnknownTime"))
+        return {"statusCode": 200, "body": "Checked CloudTrail health"}
+
     detail = event.get("detail") or {}
     event_name = detail.get("eventName", "UnknownEvent")
     user_identity = detail.get("userIdentity") or {}
@@ -391,10 +498,12 @@ def lambda_handler(event, context):
         print(f"Skipping self-action for event '{event_name}' triggered by '{actor_arn}'")
         return {"statusCode": 200, "body": "Ignored self-triggered event"}
 
-    if event_name == "AuthorizeSecurityGroupIngress":
-        remediate_security_group(detail, actor_arn, source_ip, event_time)
-    elif event_name in ("PutBucketPublicAccessBlock", "DeleteBucketPublicAccessBlock"):
+    if event_name in SG_EVENTS:
+        remediate_security_group(detail, event_name, actor_arn, source_ip, event_time)
+    elif event_name in S3_EVENTS:
         remediate_s3_public_access(detail, event_name, actor_arn, source_ip, event_time)
+    elif event_name in CLOUDTRAIL_EVENTS:
+        remediate_cloudtrail_tampering(detail, event_name, actor_arn, source_ip, event_time)
     else:
         print(f"Unhandled event received: {event_name}")
 
@@ -453,8 +562,15 @@ def find_risky_permissions(ip_permissions):
     return risky
 
 
-def remediate_security_group(detail, actor_arn, source_ip, event_time):
-    group_id = (detail.get("requestParameters") or {}).get("groupId")
+def extract_sg_group_id(detail, event_name):
+    params = detail.get("requestParameters") or {}
+    if event_name == "ModifySecurityGroupRules":
+        return (params.get("ModifySecurityGroupRulesRequest") or {}).get("GroupId")
+    return params.get("groupId")
+
+
+def remediate_security_group(detail, event_name, actor_arn, source_ip, event_time):
+    group_id = extract_sg_group_id(detail, event_name)
     if group_id != TARGET_SG_ID:
         return
 
@@ -467,6 +583,7 @@ def remediate_security_group(detail, actor_arn, source_ip, event_time):
             "status": "NO_RISKY_RULES_FOUND",
             "resource_type": "EC2_SECURITY_GROUP",
             "resource_id": group_id,
+            "trigger_event": event_name,
             "actor_arn": actor_arn,
             "source_ip": source_ip,
             "event_time": event_time
@@ -482,7 +599,7 @@ def remediate_security_group(detail, actor_arn, source_ip, event_time):
         "alert": "SECURITY_INCIDENT_REMEDIATED",
         "resource_type": "EC2_SECURITY_GROUP",
         "resource_id": group_id,
-        "trigger_event": "AuthorizeSecurityGroupIngress",
+        "trigger_event": event_name,
         "actor_arn": actor_arn,
         "source_ip": source_ip,
         "event_time": event_time,
@@ -520,6 +637,68 @@ def remediate_s3_public_access(detail, event_name, actor_arn, source_ip, event_t
     }
     print(json.dumps(incident))
     send_alert(f"[AWS Self-Healing] S3 remediated: {bucket_name}", incident)
+
+
+def remediate_cloudtrail_tampering(detail, event_name, actor_arn, source_ip, event_time):
+    params = detail.get("requestParameters") or {}
+    trail_ref = params.get("trailName") if event_name == "PutEventSelectors" else params.get("name")
+
+    if trail_ref not in (TARGET_TRAIL_NAME, TARGET_TRAIL_ARN):
+        return
+
+    if event_name == "StopLogging":
+        cloudtrail_client.start_logging(Name=TARGET_TRAIL_NAME)
+        incident = {
+            "alert": "SECURITY_INCIDENT_REMEDIATED",
+            "severity": "CRITICAL",
+            "mitre_attack": "T1562.008",
+            "resource_type": "CLOUDTRAIL",
+            "resource_id": TARGET_TRAIL_NAME,
+            "trigger_event": event_name,
+            "actor_arn": actor_arn,
+            "source_ip": source_ip,
+            "event_time": event_time,
+            "action_taken": "Restarted CloudTrail logging via StartLogging"
+        }
+        print(json.dumps(incident))
+        send_alert(f"[AWS Self-Healing] CRITICAL: CloudTrail restarted ({TARGET_TRAIL_NAME})", incident)
+        return
+
+    incident = {
+        "alert": "CRITICAL_CLOUDTRAIL_TAMPERING",
+        "severity": "CRITICAL",
+        "mitre_attack": "T1562.008",
+        "resource_type": "CLOUDTRAIL",
+        "resource_id": TARGET_TRAIL_NAME,
+        "trigger_event": event_name,
+        "actor_arn": actor_arn,
+        "source_ip": source_ip,
+        "event_time": event_time,
+        "request_parameters": params,
+        "action_taken": "Alert-only (manual triage & Terraform drift recovery recommended)"
+    }
+    print(json.dumps(incident, default=str))
+    send_alert(f"[AWS Self-Healing] CRITICAL: CloudTrail {event_name} ({TARGET_TRAIL_NAME})", incident)
+
+
+def check_cloudtrail_health(event_time):
+    status = cloudtrail_client.get_trail_status(Name=TARGET_TRAIL_NAME)
+    if status.get("IsLogging"):
+        return
+
+    cloudtrail_client.start_logging(Name=TARGET_TRAIL_NAME)
+    incident = {
+        "alert": "SECURITY_INCIDENT_REMEDIATED",
+        "severity": "CRITICAL",
+        "mitre_attack": "T1562.008",
+        "resource_type": "CLOUDTRAIL",
+        "resource_id": TARGET_TRAIL_NAME,
+        "trigger_event": "ScheduledWatchdog_IsLoggingFalse",
+        "detected_at": event_time,
+        "action_taken": "Detected stopped CloudTrail via scheduled watchdog and restarted logging via StartLogging"
+    }
+    print(json.dumps(incident))
+    send_alert(f"[AWS Self-Healing] CRITICAL: CloudTrail restarted ({TARGET_TRAIL_NAME})", incident)
 ```
 
 </details>
@@ -646,7 +825,7 @@ resource "aws_sns_topic_policy" "security_alerts_policy" {
 
 ## 🔐 Identity & Permissions (`iam.tf`)
 
-The Lambda runs with its own dedicated role — every write/publish action is pinned to a single resource ARN.
+The Lambda runs with its own dedicated role — every write, publish, and trail action is pinned to a single resource ARN.
 
 | | Permission | Scope | Why |
 | :-: | :--- | :--- | :--- |
@@ -656,10 +835,12 @@ The Lambda runs with its own dedicated role — every write/publish action is pi
 | 🪣 | `s3:PutBucketPublicAccessBlock` | **Target bucket ARN only** | Restore S3 protection |
 | 📧 | `sns:Publish` | **Target SNS topic ARN only** | Send incident alerts |
 | 📬 | `sqs:SendMessage` | **Target SQS DLQ ARN only** | Forward failed async events |
+| 🕵️ | `cloudtrail:StartLogging`, `cloudtrail:GetTrailStatus` | **Target trail ARN only** | Check health & restart stopped audit trail *(cannot delete or modify trail config)* |
 
 ### ✨ Highlights
 
-- 🚫 **No wildcards on write actions** — every change, publish, and enqueue permission is pinned to a single ARN
+- 🚫 **No wildcards on write actions** — every change, publish, enqueue, and trail permission is pinned to a single ARN
+- 🛡️ **No over-privileged trail access** — Lambda can check status and restart logging, but cannot alter selectors or delete the trail
 - 🔗 **No hardcoded ARNs** — resources are referenced directly in Terraform
 - 🗑️ **7-day log retention** — keeps logs useful and storage costs near zero
 - 🧩 **Role ARN injected into anti-loop check** — passed via `LAMBDA_ROLE_ARN` in `lambda.tf`, with no hardcoded role names in Python
@@ -736,6 +917,15 @@ resource "aws_iam_role_policy" "lambda_least_privilege" {
         Effect   = "Allow"
         Action   = ["sqs:SendMessage"]
         Resource = aws_sqs_queue.lambda_dlq.arn
+      },
+      {
+        Sid    = "AllowRestartAuditTrail"
+        Effect = "Allow"
+        Action = [
+          "cloudtrail:StartLogging",
+          "cloudtrail:GetTrailStatus"
+        ]
+        Resource = aws_cloudtrail.main_trail.arn
       }
     ]
   })
@@ -754,7 +944,7 @@ No manual zipping or console uploads — Terraform packages and deploys the func
 | :-: | :--- | :--- |
 | 🗜️ | **Package** | `archive` provider zips `remediation.py` automatically |
 | 🔄 | **Redeploy on change** | `source_code_hash` triggers an update only when the code changes |
-| 🔗 | **Wire-up** | SG ID, bucket name, role ARN & SNS topic ARN injected as environment variables |
+| 🔗 | **Wire-up** | SG ID, bucket name, role ARN, SNS topic ARN, trail name & trail ARN injected as environment variables |
 | 📬 | **Failure handling** | `dead_letter_config` forwards exhausted async invocations to `self-healing-lambda-dlq` |
 | ⏱️ | **Runtime** | Python 3.12 · handler `remediation.lambda_handler` · 15s timeout · **256 MB** memory |
 | 🧱 | **Safe ordering** | `depends_on` creates the log group and IAM policy **before** the function |
@@ -789,6 +979,8 @@ resource "aws_lambda_function" "remediator" {
       TARGET_BUCKET_NAME = aws_s3_bucket.target_bucket.id
       LAMBDA_ROLE_ARN    = aws_iam_role.lambda_exec_role.arn
       SNS_TOPIC_ARN      = aws_sns_topic.security_alerts.arn
+      TARGET_TRAIL_NAME  = aws_cloudtrail.main_trail.name
+      TARGET_TRAIL_ARN   = aws_cloudtrail.main_trail.arn
     }
   }
 
@@ -806,11 +998,11 @@ resource "aws_lambda_function" "remediator" {
 ## 🛠️ Quick Start
 
 ```powershell
-aws configure                                    # region: eu-north-1
+aws configure                                                      # region: eu-north-1
 'alert_email = "you@example.com"' | Set-Content terraform.tfvars   # gitignored
 terraform init
 terraform plan
-terraform apply                                  # then confirm the SNS subscription email!
+terraform apply                                                    # then confirm the SNS subscription email!
 terraform output
 ```
 
@@ -818,26 +1010,30 @@ terraform output
 
 ## 💥 Live Attack Simulation
 
-Protected resources were deliberately misconfigured from the CLI (as the `terraform-admin` IAM user) to verify the whole chain: **CloudTrail ➜ EventBridge ➜ Lambda ➜ auto-fix ➜ SNS email alert**.
+Protected resources were deliberately misconfigured from the CLI (as the `terraform-admin` IAM user) to verify the whole chain: **CloudTrail ➜ EventBridge ➜ Lambda ➜ auto-fix ➜ SNS email alert** — plus the independent **`rate(5 minutes)` watchdog**.
 
 > Scenarios 1 & 2 were measured on 2026-12-21 (before the exact-ARN anti-loop, selective SG, and SNS updates). CloudTrail `event_time` has one-second precision, so times are approximate.
 >
-> Re-verified S3 on 2026-12-22 after switching to exact `sessionIssuer.arn` matching (~6 s fix, `551.65 ms` runtime + `464.99 ms` cold start, self-action skipped in `1.74 ms`). Scenario 3 was recorded on 2026-12-22, and Scenario 4 (SNS email alert) on 2026-12-23.
+> Re-verified S3 on 2026-12-22 after switching to exact `sessionIssuer.arn` matching (~6 s fix, `551.65 ms` runtime + `464.99 ms` cold start, self-action skipped in `1.74 ms`). Scenario 3 was recorded on 2026-12-22, Scenario 4 on 2026-12-23, and Scenarios 5 & 6 (plus `UpdateTrail` verification) on 2026-12-28.
 
 ### ⏱️ Results
 
-| Scenario | API call (`event_time`, UTC) | Remediation logged / alert (UTC) | Time to fix | Lambda duration |
+| Scenario | API call (`event_time`, UTC) | Remediation logged / started (UTC) | Time to fix | Lambda duration |
 | :--- | :---: | :---: | :---: | :---: |
 | 🪣 S3 Public Access Block disabled | 13:11:38 | 13:11:46.677 | **~9 s** | 583 ms (+589 ms cold start) |
 | 🔥 SSH (22) opened to `0.0.0.0/0` | 13:17:22 | 13:17:26.964 | **~5 s** | 749 ms (+600 ms cold start) |
-| 🛡️ Selective SG: `443` kept, `22` revoked | 12:49:06 (`443`) / 12:49:32 (`22`) | 12:49:09.744 / 12:49:34.739 | **~4 s** (`443` check) / **~3 s** (`22` fix) | 450 ms (+481 ms cold) / 540 ms (warm) |
-| 📧 SSH (22) revoked + SNS email alert | 11:42:01 | 11:42 *(email 12:42 CET)* | **< 25 s** *(email same minute)* | — *(SNS alert verified)* |
+| 🛡️ Selective SG: `443` kept, `22` revoked | 12:49:06 (`443`) / 12:49:32 (`22`) | 12:49:09.744 / 12:49:34.739 | **~4 s** (`443`) / **~3 s** (`22`) | 450 ms (+481 ms cold) / 540 ms (warm) |
+| 📧 SSH (22) revoked + SNS email alert | 11:42:01 | 11:42 *(email 12:42 CET)* | **< 25 s** *(same minute)* | — *(SNS alert verified)* |
+| ✏️ SG rule modified (`443` → `22`) | 11:31:36 (`443`) / 11:32:02 (`22`) | 11:31:39.907 / 11:32:04.794 | **~4 s** (`443`) / **~3 s** (`22`) | 321 ms (+598 ms cold) / 620 ms (warm) |
+| 🚨 CloudTrail `UpdateTrail` (`T1562.008`, alert-only) | 11:53:19 | 11:53:28.295 | **~9 s** *(alert)* | 133 ms (+486 ms cold start) |
+| 🕵️ CloudTrail `StopLogging` *(event-driven)* | 12:00:51.871 | 12:00:59.138 *(restarted)* | **7.3 s** | 261 ms (+623 ms cold start) |
+| ⏱️ CloudTrail `StopLogging` *(watchdog demo)* | 12:09:58.064 | 12:10:32.128 *(detected 12:10:27Z)* | **34.1 s** | — *(watchdog SNS alert verified)* |
 
 ### ⚡ Lambda triggers
 
-Both EventBridge rules are attached to the function and `ENABLED`.
+*(Initial Phase 2 snapshot showing the first two EventBridge rules; all **five** rules are now attached and `ENABLED`.)*
 
-![Lambda function with two EventBridge triggers](docs/demo-lambda-overview.png)
+![Lambda function with EventBridge triggers](docs/demo-lambda-overview.png)
 
 ### 🪣 Scenario 1: disabling S3 Public Access Block
 
@@ -919,6 +1115,51 @@ AWS confirms the rule was created (`"Return": true`), and after 25 seconds `desc
 
 ![SNS email alert containing the JSON remediation report](docs/demo-sns-email.png)
 
+### ✏️ Scenario 5: modifying an existing SG rule (`443` → `22`)
+
+Even without adding a new rule, editing an allowed rule in place via `ModifySecurityGroupRules` bypasses `AuthorizeSecurityGroupIngress`. Our dedicated `detect-sg-rules-modify` rule parses the nested `ModifySecurityGroupRulesRequest.GroupId` field and revokes the modified rule automatically.
+
+```powershell
+$sgrId = aws ec2 authorize-security-group-ingress --group-id sg-0464177fb261c8ccd --protocol tcp --port 443 --cidr 0.0.0.0/0 --query "SecurityGroupRules[0].SecurityGroupRuleId" --output text
+Write-Host "Created rule: $sgrId"
+
+Start-Sleep -Seconds 15
+
+aws ec2 modify-security-group-rules --group-id sg-0464177fb261c8ccd --security-group-rules "SecurityGroupRuleId=$sgrId,SecurityGroupRule={IpProtocol=tcp,FromPort=22,ToPort=22,CidrIpv4=0.0.0.0/0}"
+
+Start-Sleep -Seconds 25
+
+aws ec2 describe-security-groups --group-ids sg-0464177fb261c8ccd --query "SecurityGroups[0].IpPermissions"
+```
+
+`modify-security-group-rules` succeeds (`"Return": true`), the `443` setup logs `NO_RISKY_RULES_FOUND` (`~4 s`), and the modified TCP `22` rule is revoked in **~3 s** (`620.12 ms` warm), returning `[]`.
+
+![ModifySecurityGroupRules rollback in PowerShell](docs/demo-sg-modify.png)
+
+**SNS Email Alert:** reports `"trigger_event": "ModifySecurityGroupRules"` and the revoked TCP `22` (`0.0.0.0/0`) rule.
+
+![SNS email alert for ModifySecurityGroupRules remediation](docs/alert-sg-modify.png)
+
+### 🕵️ Scenario 6: CloudTrail `StopLogging` defense evasion (`T1562.008`)
+
+```powershell
+aws cloudtrail stop-logging --name self-healing-audit-trail
+aws cloudtrail get-trail-status --name self-healing-audit-trail --query "IsLogging"
+Start-Sleep -Seconds 25
+aws cloudtrail get-trail-status --name self-healing-audit-trail --query "{IsLogging:IsLogging,Stopped:StopLoggingTime,Started:StartLoggingTime}"
+```
+
+Both defense layers were verified live on 2026-12-28:
+
+- **Event-driven path (`detect-cloudtrail-tampering`):** restarted logging automatically in **7.3 s** (`12:00:51.871Z` → `12:00:59.138Z`, `261.23 ms` runtime + `623.33 ms` cold start). A separate `UpdateTrail` tampering test also triggered `CRITICAL_CLOUDTRAIL_TAMPERING` alert-only delivery in **~9 s** (`133.24 ms` + `485.60 ms` cold start).
+- **Scheduled watchdog fallback (`check-cloudtrail-status`):** in the clean screenshot run below, the `rate(5 minutes)` watchdog detected `IsLogging: false` at `12:10:27Z` and restarted logging by `12:10:32Z` (**34.1 s** total outage, `13:09:58.064+01:00` → `13:10:32.128+01:00`).
+
+![CloudTrail StopLogging auto-recovery in PowerShell](docs/demo-cloudtrail-stop.png)
+
+**SNS Email Alert:** delivers the `CRITICAL` `MITRE T1562.008` report confirming `ScheduledWatchdog_IsLoggingFalse` detected the stopped trail and restored logging via `StartLogging`.
+
+![CRITICAL SNS email alert confirming CloudTrail watchdog restart](docs/alert-cloudtrail-stop.png)
+
 ---
 
 ## 🔒 Security Practices
@@ -928,9 +1169,10 @@ AWS confirms the rule was created (`"Return": true`), and after 25 seconds `desc
 | 👤 | **No root usage** | Deployments via dedicated `terraform-admin` IAM identity |
 | 🗄️ | **State & secret hygiene** | `*.tfstate`, `*.zip`, and `*.tfvars` excluded from Git; `alert_email` marked `sensitive = true` |
 | 🔏 | **Log integrity & queue encryption** | CloudTrail SHA-256 digests detect tampering; SQS DLQ encrypted with SSE-SQS |
-| 🔑 | **Least privilege** | Lambda role pinned to target SG, S3 bucket, SNS topic, and SQS DLQ ARNs only |
-| 🛡️ | **Confused-deputy protection** | `aws:SourceArn` on CloudTrail S3 & SNS policies + `source_arn` on Lambda permissions |
+| 🔑 | **Least privilege** | Lambda role pinned to target SG, S3 bucket, SNS topic, SQS DLQ, and CloudTrail ARNs only |
+| 🛡️ | **Confused-deputy protection** | `aws:SourceArn` on CloudTrail S3 & SNS policies + `source_arn` on all 5 Lambda permissions |
 | ♻️ | **Exact anti-loop guard** | Verifies `AssumedRole` + exact `sessionIssuer.arn` instead of substring matching |
+| 🕵️ | **Defense-in-depth audit recovery** | Event-driven `T1562.008` detection backed by an independent `rate(5m)` `GetTrailStatus` watchdog |
 
 ---
 
@@ -952,14 +1194,14 @@ AWS confirms the rule was created (`"Return": true`), and after 25 seconds `desc
 
 - [x] 📧 **Real-time SNS email alerting** (`alerting.tf`, `variables.tf`, `remediation.py`) — *done*
 - [x] 📬 **SQS Dead-Letter Queue & CloudWatch error alarm** + `256 MB` Lambda memory — *done*
-- [ ] 🛡️ **Defense evasion protection** (`StopLogging` / `PutEventSelectors` on CloudTrail) + `ModifySecurityGroupRules`
+- [x] 🛡️ **Defense evasion protection** (`StopLogging` / `DeleteTrail` / `UpdateTrail` / `PutEventSelectors` + `rate(5m)` watchdog) & `ModifySecurityGroupRules` — *done*
 - [ ] 🧪 **`pytest` unit tests & GitHub Actions CI** (`terraform fmt`, `validate`, `ruff`, Trivy/Checkov)
 
 ---
 
 ## 🧰 Tech Stack
 
-`Terraform` · `AWS CloudTrail` · `Amazon EventBridge` · `AWS Lambda` · `Amazon SNS` · `Amazon SQS` · `CloudWatch Alarms` · `CloudWatch Logs` · `Python 3.12` · `boto3` · `IAM` · `S3` · `VPC`
+`Terraform` · `AWS CloudTrail` · `Amazon EventBridge` · `AWS Lambda` · `Amazon SNS` · `Amazon SQS` · `CloudWatch Alarms` · `CloudWatch Logs` · `Python 3.12` · `boto3` · `IAM` · `S3` · `VPC` · `MITRE ATT&CK`
 
 ---
 
